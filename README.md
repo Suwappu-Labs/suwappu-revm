@@ -127,7 +127,7 @@ Pool rewards use an accumulator model:
 - `MIN_EXTERNAL_REWARD = 1e9`, `MAX_EXTERNAL_REWARD = 1e25`
 - `ACTIVE_VALSET_SIZE = 200`
 
-See implementation constants in `crates/monad-revm/src/staking/constants.rs`.
+See implementation constants in `crates/suwappu-revm/src/staking/constants.rs`.
 
 ### Staking API surface in `monad-revm`
 
@@ -186,16 +186,16 @@ The staking precompile is implemented for both read methods and state-mutating u
 
 Core modules:
 
-- `crates/monad-revm/src/staking/mod.rs`: top-level precompile dispatcher and read handlers.
-- `crates/monad-revm/src/staking/write.rs`: user write handlers, syscalls, and payability logic.
-- `crates/monad-revm/src/staking/storage.rs`: storage key derivation for staking namespaces.
-- `crates/monad-revm/src/staking/types.rs`: validator, delegator, withdrawal, and list types.
-- `crates/monad-revm/src/staking/interface.rs`: ABI definitions and selectors.
-- `crates/monad-revm/src/staking/constants.rs`: gas-independent staking constants.
+- `crates/suwappu-revm/src/staking/mod.rs`: top-level precompile dispatcher and read handlers.
+- `crates/suwappu-revm/src/staking/write.rs`: user write handlers, syscalls, and payability logic.
+- `crates/suwappu-revm/src/staking/storage.rs`: storage key derivation for staking namespaces.
+- `crates/suwappu-revm/src/staking/types.rs`: validator, delegator, withdrawal, and list types.
+- `crates/suwappu-revm/src/staking/interface.rs`: ABI definitions and selectors.
+- `crates/suwappu-revm/src/staking/constants.rs`: gas-independent staking constants.
 
 Block lifecycle helpers:
 
-- `crates/monad-revm/src/api/block.rs` exposes `apply_syscall_reward`, `apply_syscall_snapshot`, `apply_syscall_on_epoch_change`, and `apply_epoch_boundary`.
+- `crates/suwappu-revm/src/api/block.rs` exposes `apply_syscall_reward`, `apply_syscall_snapshot`, `apply_syscall_on_epoch_change`, and `apply_epoch_boundary`.
 - `syscallReward` supports extended calldata (`selector + blockAuthor + reward`) for `SystemCallEvm` environments that cannot attach `msg.value` to system calls.
 
 Reader integration path:

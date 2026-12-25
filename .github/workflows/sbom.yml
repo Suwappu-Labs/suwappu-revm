@@ -4,8 +4,8 @@ name: SBOM
 # workspace and attaches it to each published GitHub Release.
 #
 # A pre-generated SBOM is also committed at sbom/suwappu-revm.cdx.json so the
-# artifact is available without running this workflow (Actions billing is
-# currently disabled on this repo). All third-party actions are SHA-pinned.
+# artifact is available without running this workflow. All third-party actions
+# are SHA-pinned.
 
 on:
   release:

@@ -27,7 +27,7 @@ can be deployed and tested here.
 
 ```sh
 # From the repo root
-cargo +1.90 run -p suwappu-node -- --port 8545 --chain-id 31337
+cargo run -p suwappu-node -- --port 8545 --chain-id 31337
 ```
 
 Options:
@@ -98,7 +98,7 @@ curl -s -X POST http://127.0.0.1:8545 \
 ## Running the acceptance test
 
 ```sh
-cargo +1.90 test -p suwappu-node
+cargo test -p suwappu-node
 ```
 
 The `node_smoke` integration test:

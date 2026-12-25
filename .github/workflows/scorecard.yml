@@ -5,9 +5,9 @@ name: Scorecard supply-chain security
 # public OpenSSF API (publish_results: false), so there is intentionally
 # no Scorecard badge.
 #
-# All third-party actions are SHA-pinned. Actions billing is currently
-# disabled on this repo, so this workflow is staged and will run once
-# billing is enabled.
+# All third-party actions are SHA-pinned. GitHub switches the weekly schedule
+# off after 60 days without repository activity; turn it back on in the
+# Actions tab.
 
 on:
   branch_protection_rule:

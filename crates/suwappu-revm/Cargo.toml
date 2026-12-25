@@ -25,10 +25,10 @@ auto_impl.workspace = true
 alloy-sol-types.workspace = true
 
 # Suwappu DAG on-chain PQ: native ML-DSA-65 (FIPS 204) verifier wired in as the
-# 0x0101 precompile (P5b). Pinned to the published git tag on Suwappu-Labs/suwappu-dag
-# (token auth via the git credential helper), same pattern as the suwappu-db
-# state-substrate dependency — builds from a clean checkout, no sibling dir needed.
-suwappu-mldsa-precompile = { git = "https://github.com/Suwappu-Labs/suwappu-dag.git", tag = "v0.3.0" }
+# 0x0101 precompile (P5b). Pure Rust, so every node computes the same answer on
+# every CPU. Do not go back to `pqcrypto-mldsa` here: its AVX2 path accepts
+# signatures FIPS 204 rejects (RUSTSEC-2026-0586) and it is unmaintained.
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc"] }
 
 # BLAKE3 (0x0102 precompile): the hash Suwappu-DAG uses for consensus certificate /
 # vote digests — needed on-chain so a consensus verifier can recompute a cert
@@ -40,7 +40,8 @@ serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 rstest.workspace = true
-# Real ML-DSA-65 keygen/sign for the 0x0101 precompile functional test.
+# ML-DSA-65 keygen/sign for the 0x0101 precompile functional test. Deliberately a
+# different implementation from the verifier: it is the one Suwappu validators sign with.
 pqcrypto-mldsa = "0.1"
 pqcrypto-traits = "0.3"
 

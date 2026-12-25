@@ -182,22 +182,47 @@ fn monad_point_evaluation_run(input: &[u8], gas_limit: u64) -> PrecompileResult 
 /// margin (P5b proposes 8–12k). Benchmark + tighten before mainnet.
 pub const SUWAPPU_MLDSA65_VERIFY_GAS: u64 = 12_000;
 
+/// ML-DSA-65 public key length (FIPS 204, table 2).
+pub const SUWAPPU_MLDSA65_PUBKEY_LEN: usize = 1952;
+/// ML-DSA-65 signature length (FIPS 204, table 2).
+pub const SUWAPPU_MLDSA65_SIGNATURE_LEN: usize = 3309;
+
 /// Suwappu DAG ML-DSA-65 verify precompile run function (address 0x0101).
 ///
 /// Input  = pubkey(1952) || signature(3309) || message  (tight, no padding).
 /// Output = 32-byte word, last byte 1 iff the ML-DSA-65 signature is valid.
 ///
-/// Delegates to the in-tree `suwappu_mldsa_precompile::verify`, which never
-/// panics: any malformed input (short, bad key/sig encoding, invalid signature)
-/// maps to the false word. This is the on-chain post-quantum trust anchor (P5b):
+/// Never reverts on bad input: anything malformed (short, bad sig encoding,
+/// invalid signature) maps to the false word. This is the on-chain post-quantum
+/// trust anchor (P5b):
 /// it lets mint/unlock/finalize require a real FIPS-204 signature, with no SNARK
 /// wrapper and no scheme substitution.
 fn suwappu_mldsa65_verify_run(input: &[u8], gas_limit: u64) -> PrecompileResult {
     if SUWAPPU_MLDSA65_VERIFY_GAS > gas_limit {
         return Err(PrecompileError::OutOfGas);
     }
-    let out = suwappu_mldsa_precompile::verify(input);
-    Ok(PrecompileOutput::new(SUWAPPU_MLDSA65_VERIFY_GAS, Bytes::from(out.to_vec())))
+    let out = B256::with_last_byte(suwappu_mldsa65_verify(input) as u8);
+    Ok(PrecompileOutput::new(SUWAPPU_MLDSA65_VERIFY_GAS, out.into()))
+}
+
+/// `true` iff `input` is `pubkey || signature || message` with a FIPS 204
+/// ML-DSA-65 signature (Algorithm 3, empty context) that verifies.
+fn suwappu_mldsa65_verify(input: &[u8]) -> bool {
+    use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
+
+    let Some((pubkey, rest)) = input.split_at_checked(SUWAPPU_MLDSA65_PUBKEY_LEN) else {
+        return false;
+    };
+    let Some((signature, message)) = rest.split_at_checked(SUWAPPU_MLDSA65_SIGNATURE_LEN) else {
+        return false;
+    };
+    let Ok(pubkey) = <&EncodedVerifyingKey<MlDsa65>>::try_from(pubkey) else {
+        return false;
+    };
+    let Ok(signature) = Signature::<MlDsa65>::try_from(signature) else {
+        return false;
+    };
+    VerifyingKey::<MlDsa65>::decode(pubkey).verify_with_context(message, &[], &signature)
 }
 
 /// BLAKE3 precompile base gas.

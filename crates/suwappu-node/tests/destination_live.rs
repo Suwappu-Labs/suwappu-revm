@@ -372,7 +372,10 @@ async fn destination_live() {
         }, "latest"]),
     )
     .await;
-    assert!(sim.get("error").is_none(), "eth_call simulation of proposeEpochTransition must succeed: {sim:?}");
+    assert!(
+        sim.get("error").is_none(),
+        "eth_call simulation of proposeEpochTransition must succeed: {sim:?}"
+    );
     let sim_hex = sim["result"].as_str().expect("eth_call result");
     let sim_bytes = hex::decode(sim_hex.strip_prefix("0x").unwrap_or(sim_hex)).expect("valid hex");
     let proposal_id: alloy_primitives::B256 =

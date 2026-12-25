@@ -6,17 +6,22 @@
 //! - No header validation for prevrandao or excess_blob_gas (Monad doesn't use these)
 use revm::{
     context_interface::{
+        journaled_state::account::JournaledAccountTr,
         result::{HaltReason, InvalidTransaction},
         transaction::{AuthorizationTr, TransactionType},
-        Block, Cfg, ContextTr, JournalTr, Transaction,
+        Block, Cfg, ContextTr, Database, JournalTr, Transaction,
     },
     handler::{
-        evm::FrameTr, handler::EvmTrError, validation, EthFrame, EvmTr, FrameResult, Handler,
-        MainnetHandler,
+        evm::FrameTr, handler::EvmTrError, pre_execution, validation, EthFrame, EvmTr, FrameResult,
+        Handler, MainnetHandler,
     },
     inspector::{Inspector, InspectorEvmTr, InspectorHandler},
-    interpreter::{interpreter::EthInterpreter, interpreter_action::FrameInit},
+    interpreter::{
+        interpreter::EthInterpreter, interpreter_action::FrameInit, FrameInput, GasTracker,
+        InitialAndFloorGas,
+    },
     primitives::{hardfork::SpecId, U256},
+    state::Bytecode,
 };
 
 use crate::chain::MonadChainContext;
@@ -51,6 +56,44 @@ impl<EVM, ERROR, FRAME> Default for MonadHandler<EVM, ERROR, FRAME> {
     }
 }
 
+fn validate_monad_against_state_and_deduct_caller<CTX, ERROR>(
+    context: &mut CTX,
+) -> Result<(), ERROR>
+where
+    CTX: ContextTr,
+    ERROR: From<InvalidTransaction> + From<<CTX::Db as Database>::Error>,
+{
+    let (block, tx, cfg, journal, _, _) = context.all_mut();
+
+    let mut caller = journal.load_account_with_code_mut(tx.caller())?.data;
+    pre_execution::validate_account_nonce_and_code_with_components(
+        &caller.account().info,
+        tx,
+        cfg,
+    )?;
+
+    let is_balance_check_disabled = cfg.is_balance_check_disabled();
+    let gas_fee =
+        U256::from(tx.gas_limit()) * U256::from(tx.effective_gas_price(block.basefee() as u128));
+    let balance = *caller.balance();
+    if !is_balance_check_disabled && balance < gas_fee {
+        return Err(InvalidTransaction::Str("insufficient balance for fee".into()).into());
+    }
+
+    let mut new_balance = balance.saturating_sub(gas_fee);
+    if is_balance_check_disabled {
+        // Preserve upstream revm semantics for simulations/fuzzing: skip rejection,
+        // but keep enough balance for the value transfer path to proceed.
+        new_balance = new_balance.max(tx.value());
+    }
+
+    caller.set_balance(new_balance);
+    if tx.kind().is_call() {
+        caller.bump_nonce();
+    }
+    Ok(())
+}
+
 impl<EVM, ERROR, FRAME> Handler for MonadHandler<EVM, ERROR, FRAME>
 where
     EVM: EvmTr<Context: MonadContextTr, Frame = FRAME>,
@@ -68,6 +111,9 @@ where
     /// - EIP-7702: system sender cannot appear as an authority in authorization list
     /// - Skips header validation (prevrandao, excess_blob_gas) since Monad doesn't use these
     fn validate_env(&self, evm: &mut Self::Evm) -> Result<(), Self::Error> {
+        let spec = evm.ctx_ref().cfg().spec();
+        evm.ctx().journal_mut().set_monad_spec(spec);
+
         // Reject blob transactions (EIP-4844) - Monad does not support them
         let tx_type = TransactionType::from(evm.ctx().tx().tx_type());
         if tx_type == TransactionType::Eip4844 {
@@ -100,35 +146,12 @@ where
         validation::validate_tx_env(evm.ctx(), spec).map_err(Into::into)
     }
 
-    fn pre_execution(&self, evm: &mut Self::Evm) -> Result<u64, Self::Error> {
-        self.validate_against_state_and_deduct_caller(evm)?;
-        self.load_accounts(evm)?;
-        let gas = self.apply_eip7702_auth_list(evm)?;
-
-        let sender = evm.ctx().tx().caller();
-        let basefee = evm.ctx().block().basefee() as u128;
-        let effective_gas_price = evm.ctx().tx().effective_gas_price(basefee);
-        let gas_limit = evm.ctx().tx().gas_limit();
-        let spec = evm.ctx().cfg().spec();
-        let chain = evm.ctx().chain().clone();
-        let (sender_is_delegated, sender_account) = {
-            let sender_account = evm.ctx().journal_mut().load_account_with_code(sender)?.data;
-            (
-                sender_account.info.code.as_ref().is_some_and(revm::bytecode::Bytecode::is_eip7702),
-                sender_account.clone(),
-            )
-        };
-
-        evm.ctx().journal_mut().reserve_balance_mut().init(ReserveBalanceInit {
-            chain: &chain,
-            spec,
-            sender,
-            effective_gas_price,
-            gas_limit,
-            sender_is_delegated,
-            sender_account: Some(&sender_account),
-        });
-        Ok(gas)
+    fn validate_against_state_and_deduct_caller(
+        &self,
+        evm: &mut Self::Evm,
+        _init_and_floor_gas: &mut InitialAndFloorGas,
+    ) -> Result<(), Self::Error> {
+        validate_monad_against_state_and_deduct_caller::<_, Self::Error>(evm.ctx())
     }
 
     // Disable gas refunds
@@ -137,8 +160,9 @@ where
         _evm: &mut Self::Evm,
         exec_result: &mut <<Self::Evm as EvmTr>::Frame as FrameTr>::FrameResult,
         _eip7702_refund: i64,
-    ) {
+    ) -> Result<(), Self::Error> {
         exec_result.gas_mut().set_refund(0);
+        Ok(())
     }
 
     // Don't reimburse caller
@@ -177,6 +201,58 @@ where
 
         Ok(())
     }
+
+    fn first_frame_input(
+        &mut self,
+        evm: &mut Self::Evm,
+        gas: &mut GasTracker,
+    ) -> Result<Option<FrameInit>, Self::Error> {
+        let Some(mut frame) = self.mainnet.first_frame_input(evm, gas)? else {
+            return Ok(None);
+        };
+
+        if let FrameInput::Call(inputs) = &mut frame.frame_input {
+            let account =
+                &evm.ctx().journal_mut().load_account_with_code(inputs.target_address)?.info;
+            if let Some(delegated_address) =
+                account.code.as_ref().and_then(Bytecode::eip7702_address)
+            {
+                inputs.bytecode_address = delegated_address;
+            }
+        }
+
+        if !evm.ctx().journal().preserves_reserve_balance_tracker() {
+            let sender = evm.ctx().tx().caller();
+            let basefee = evm.ctx().block().basefee() as u128;
+            let effective_gas_price = evm.ctx().tx().effective_gas_price(basefee);
+            let gas_limit = evm.ctx().tx().gas_limit();
+            let spec = evm.ctx().cfg().spec();
+            let chain = evm.ctx().chain().clone();
+            let (sender_is_delegated, sender_account) = {
+                let sender_account = evm.ctx().journal_mut().load_account_with_code(sender)?.data;
+                (
+                    sender_account
+                        .info
+                        .code
+                        .as_ref()
+                        .is_some_and(revm::bytecode::Bytecode::is_eip7702),
+                    sender_account.clone(),
+                )
+            };
+
+            evm.ctx().journal_mut().reserve_balance_mut().init(ReserveBalanceInit {
+                chain: &chain,
+                spec,
+                sender,
+                effective_gas_price,
+                gas_limit,
+                sender_is_delegated,
+                sender_account: Some(&sender_account),
+            });
+        }
+
+        Ok(Some(frame))
+    }
 }
 
 impl<EVM, ERROR> InspectorHandler for MonadHandler<EVM, ERROR, EthFrame<EthInterpreter>>
@@ -197,18 +273,137 @@ mod tests {
     use crate::{
         api::builder::MonadBuilder,
         api::default_ctx::{monad_context_with_db, DefaultMonad},
+        reserve_balance::abi::{DIPPED_INTO_RESERVE_SELECTOR, RESERVE_BALANCE_ADDRESS},
+        staking::{interface::IMonadStaking::getEpochCall, STAKING_ADDRESS},
+        MonadCfgEnv, MonadHardfork,
     };
+    use alloc::vec;
+    use alloy_sol_types::SolCall;
     use revm::{
+        bytecode::{opcode, Bytecode},
         context::{result::EVMError, Context, TxEnv},
         context_interface::{
             either::Either,
+            result::{ExecutionResult, ResultAndState},
             transaction::{Authorization, RecoveredAuthority, RecoveredAuthorization},
         },
         database::InMemoryDB,
         inspector::NoOpInspector,
-        primitives::{Address, TxKind, B256},
+        primitives::{Address, Bytes, TxKind, B256},
+        state::AccountInfo,
         ExecuteEvm,
     };
+
+    fn reserve_balance_query_code() -> Bytecode {
+        let mut code = vec![opcode::PUSH4];
+        code.extend_from_slice(&DIPPED_INTO_RESERVE_SELECTOR);
+        code.extend_from_slice(&[
+            opcode::PUSH0,
+            opcode::MSTORE,
+            opcode::PUSH1,
+            0x20,
+            opcode::PUSH0,
+            opcode::PUSH1,
+            0x04,
+            opcode::PUSH1,
+            0x1c,
+            opcode::PUSH0,
+            opcode::PUSH2,
+            0x10,
+            0x01,
+            opcode::GAS,
+            opcode::CALL,
+            opcode::POP,
+            opcode::PUSH1,
+            0x20,
+            opcode::PUSH0,
+            opcode::RETURN,
+        ]);
+        Bytecode::new_raw(Bytes::from(code))
+    }
+
+    #[test]
+    fn synthetic_transaction_preserves_reserve_balance_tracker() {
+        let sender = Address::from([0x11; 20]);
+        let tracked = Address::from([0x22; 20]);
+        let recipient = Address::from([0x33; 20]);
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            sender,
+            revm::state::AccountInfo { balance: U256::MAX, ..Default::default() },
+        );
+        db.insert_account_info(
+            tracked,
+            revm::state::AccountInfo { balance: U256::from(1_000), ..Default::default() },
+        );
+
+        let mut ctx = monad_context_with_db(db);
+        let chain = ctx.chain().clone();
+        ctx.journal_mut().reserve_balance_mut().init(ReserveBalanceInit {
+            chain: &chain,
+            spec: MonadHardfork::MonadNine,
+            sender,
+            effective_gas_price: 0,
+            gas_limit: 0,
+            sender_is_delegated: false,
+            sender_account: None,
+        });
+        ctx.journal_mut()
+            .transfer(tracked, recipient, U256::from(1))
+            .expect("transfer should succeed");
+        assert!(ctx.journal().reserve_balance().has_violation());
+        ctx.journal_mut().set_preserve_reserve_balance_tracker(true);
+
+        let mut evm = ctx.build_monad_with_inspector(NoOpInspector {});
+        evm.ctx().block.basefee = 0;
+        let tx = TxEnv::builder()
+            .caller(sender)
+            .to(RESERVE_BALANCE_ADDRESS)
+            .data(Bytes::copy_from_slice(&DIPPED_INTO_RESERVE_SELECTOR))
+            .gas_limit(100_000)
+            .gas_price(0)
+            .build_fill();
+
+        let result = evm.transact(tx).expect("synthetic transaction should succeed");
+        let output = result.result.output().expect("precompile should return output");
+        assert_eq!(output[31], 1);
+        assert!(evm.ctx().journal().reserve_balance().has_violation());
+    }
+
+    #[test]
+    fn reserve_tracker_observes_initial_value_transfer() {
+        let sender = Address::from([0x11; 20]);
+        let target = Address::from([0x22; 20]);
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            sender,
+            AccountInfo { balance: U256::from(12), ..Default::default() },
+        );
+        db.insert_account_info(
+            target,
+            AccountInfo::default().with_code(reserve_balance_query_code()),
+        );
+
+        let mut ctx = monad_context_with_db(db);
+        ctx.chain.parent_senders_and_authorities.insert(sender);
+        ctx.chain.max_reserve_balance = U256::from(10);
+        let mut evm = ctx.build_monad_with_inspector(NoOpInspector {});
+        evm.ctx().block.basefee = 0;
+
+        let tx = TxEnv::builder()
+            .caller(sender)
+            .to(target)
+            .value(U256::from(3))
+            .gas_limit(100_000)
+            .gas_price(0)
+            .build_fill();
+
+        let result = evm.transact(tx).expect("transaction should succeed");
+        let output = result.result.output().expect("contract should return reserve status");
+        assert_eq!(output[31], 1, "initial value transfer must be tracked before execution");
+    }
 
     #[test]
     fn test_blob_transaction_rejected() {
@@ -324,16 +519,54 @@ mod tests {
              Expected {}, got {}. Gas used was {}",
             expected_balance,
             caller_balance,
-            result.result.gas_used()
+            result.result.tx_gas_used()
         );
 
         // Verify gas_used < gas_limit (to confirm unused gas wasn't refunded)
         assert!(
-            result.result.gas_used() < gas_limit,
+            result.result.tx_gas_used() < gas_limit,
             "Gas used ({}) should be less than gas_limit ({})",
-            result.result.gas_used(),
+            result.result.tx_gas_used(),
             gas_limit
         );
+    }
+
+    #[test]
+    fn test_fee_and_nonce_are_applied_exactly_once() {
+        let caller = Address::from([1u8; 20]);
+        let recipient = Address::from([2u8; 20]);
+        let initial_nonce = 7;
+        let gas_limit = 100_000u64;
+        let gas_price = 17u128;
+        let value = U256::from(123);
+        let initial_balance = U256::from(10_000_000u64);
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            caller,
+            AccountInfo { balance: initial_balance, nonce: initial_nonce, ..Default::default() },
+        );
+
+        let ctx = monad_context_with_db(db);
+        let mut evm = ctx.build_monad_with_inspector(NoOpInspector {});
+        evm.ctx().block.basefee = 0;
+
+        let tx = TxEnv::builder()
+            .caller(caller)
+            .to(recipient)
+            .value(value)
+            .nonce(initial_nonce)
+            .gas_limit(gas_limit)
+            .gas_price(gas_price)
+            .build_fill();
+
+        let result = evm.transact(tx).expect("transaction should succeed");
+        let caller_account = result.state.get(&caller).expect("caller should be in output state");
+        let expected_balance =
+            initial_balance - U256::from(gas_limit) * U256::from(gas_price) - value;
+
+        assert_eq!(caller_account.info.nonce, initial_nonce + 1);
+        assert_eq!(caller_account.info.balance, expected_balance);
     }
 
     #[test]
@@ -368,19 +601,285 @@ mod tests {
 
         // Verify refund is 0 (Monad disables refunds)
         match result.result {
-            ExecutionResult::Success { gas_refunded, .. } => {
-                assert_eq!(gas_refunded, 0, "Refund should be 0 on Monad, got {gas_refunded}");
+            ExecutionResult::Success { gas, .. } => {
+                assert_eq!(
+                    gas.inner_refunded(),
+                    0,
+                    "Refund should be 0 on Monad, got {}",
+                    gas.inner_refunded()
+                );
             }
             _ => panic!("Expected successful transaction"),
         }
     }
 
+    #[test]
+    fn test_rejects_when_balance_cannot_cover_fee() {
+        let caller = Address::from([1u8; 20]);
+        let gas_limit = 100_000u64;
+        let gas_price = 1_000_000_000u128;
+        let gas_fee = U256::from(gas_limit as u128 * gas_price);
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            caller,
+            revm::state::AccountInfo { balance: gas_fee - U256::from(1), ..Default::default() },
+        );
+
+        let ctx = monad_context_with_db(db);
+        let mut evm = ctx.build_monad_with_inspector(NoOpInspector {});
+        evm.ctx().block.basefee = 0;
+
+        let tx = TxEnv::builder()
+            .caller(caller)
+            .to(Address::from([3u8; 20]))
+            .gas_limit(gas_limit)
+            .gas_price(gas_price)
+            .build_fill();
+
+        let result = evm.transact(tx);
+        assert!(
+            matches!(
+                result,
+                Err(EVMError::Transaction(InvalidTransaction::Str(ref msg)))
+                    if msg.as_ref() == "insufficient balance for fee"
+            ),
+            "Expected fee-only balance rejection, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_accepts_transaction_when_only_fee_is_covered() {
+        let caller = Address::from([1u8; 20]);
+        let gas_limit = 100_000u64;
+        let gas_price = 1_000_000_000u128;
+        let gas_fee = U256::from(gas_limit as u128 * gas_price);
+        let initial_balance = gas_fee + U256::from(1);
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            caller,
+            revm::state::AccountInfo { balance: initial_balance, ..Default::default() },
+        );
+
+        let ctx = monad_context_with_db(db);
+        let mut evm = ctx.build_monad_with_inspector(NoOpInspector {});
+        evm.ctx().block.basefee = 0;
+
+        let tx = TxEnv::builder()
+            .caller(caller)
+            .to(Address::from([3u8; 20]))
+            .value(U256::from(2))
+            .gas_limit(gas_limit)
+            .gas_price(gas_price)
+            .build_fill();
+
+        let result = evm.transact(tx);
+        assert!(
+            result.is_ok(),
+            "Transaction should pass fee-only admission even if value later fails, got: {result:?}"
+        );
+
+        let result = result.expect("fee-only validation should admit the transaction");
+        let caller_balance = result.state.get(&caller).map(|a| a.info.balance).unwrap_or_default();
+        assert_eq!(
+            caller_balance,
+            U256::from(1),
+            "Caller should only be charged gas upfront when value transfer fails later"
+        );
+    }
+
+    #[cfg(feature = "optional_balance_check")]
+    #[test]
+    fn test_balance_check_disabled_skips_fee_rejection_and_preserves_value_path() {
+        let caller = Address::from([1u8; 20]);
+        let recipient = Address::from([3u8; 20]);
+        let gas_limit = 100_000u64;
+        let gas_price = 1_000_000_000u128;
+        let value = U256::from(2);
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            caller,
+            revm::state::AccountInfo { balance: U256::from(1), ..Default::default() },
+        );
+
+        let ctx = monad_context_with_db(db);
+        let mut evm = ctx.build_monad_with_inspector(NoOpInspector {});
+        evm.ctx().block.basefee = 0;
+        evm.ctx().cfg.0.disable_balance_check = true;
+
+        let tx = TxEnv::builder()
+            .caller(caller)
+            .to(recipient)
+            .value(value)
+            .gas_limit(gas_limit)
+            .gas_price(gas_price)
+            .build_fill();
+
+        let result =
+            evm.transact(tx).expect("disabled balance checks should admit the transaction");
+        let caller_balance = result.state.get(&caller).map(|a| a.info.balance).unwrap_or_default();
+        let recipient_balance =
+            result.state.get(&recipient).map(|a| a.info.balance).unwrap_or_default();
+
+        assert_eq!(
+            caller_balance,
+            U256::ZERO,
+            "caller balance should be topped up only enough to send value"
+        );
+        assert_eq!(recipient_balance, value, "recipient should receive the transfer value");
+    }
+
     /// Helper to create a RecoveredAuthorization with a specific authority address.
     fn make_recovered_auth(authority: Address) -> RecoveredAuthorization {
+        make_recovered_auth_to(authority, Address::from([0xAA; 20]))
+    }
+
+    fn make_recovered_auth_to(
+        authority: Address,
+        delegated_address: Address,
+    ) -> RecoveredAuthorization {
+        let authority_nonce = AccountInfo::default().nonce;
+        make_recovered_auth_to_with_nonce(authority, delegated_address, authority_nonce)
+    }
+
+    fn make_recovered_auth_to_with_nonce(
+        authority: Address,
+        delegated_address: Address,
+        nonce: u64,
+    ) -> RecoveredAuthorization {
         RecoveredAuthorization::new_unchecked(
-            Authorization { chain_id: U256::from(1), address: Address::from([0xAA; 20]), nonce: 0 },
+            Authorization { chain_id: U256::from(1), address: delegated_address, nonce },
             RecoveredAuthority::Valid(authority),
         )
+    }
+
+    fn run_same_transaction_delegated_call(
+        spec: MonadHardfork,
+        delegated_address: Address,
+        input: Bytes,
+    ) -> ResultAndState<HaltReason> {
+        let caller = Address::from([0x11; 20]);
+        let authority = Address::from([0x22; 20]);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(caller, AccountInfo { balance: U256::MAX, ..Default::default() });
+
+        let mut ctx = monad_context_with_db(db);
+        ctx.cfg = MonadCfgEnv::new_with_spec(spec);
+        let mut evm = ctx.build_monad_with_inspector(NoOpInspector {});
+        evm.ctx().block.basefee = 0;
+
+        let tx = TxEnv::builder()
+            .caller(caller)
+            .kind(TxKind::Call(authority))
+            .data(input)
+            .gas_limit(1_000_000)
+            .gas_price(0)
+            .gas_priority_fee(Some(0))
+            .authorization_list(vec![Either::Right(make_recovered_auth_to(
+                authority,
+                delegated_address,
+            ))])
+            .build_fill();
+
+        evm.transact(tx).expect("transaction should execute")
+    }
+
+    #[test]
+    fn test_same_transaction_delegated_staking_call_reverts() {
+        let input = Bytes::copy_from_slice(&getEpochCall::SELECTOR);
+        for spec in [
+            MonadHardfork::MonadEight,
+            MonadHardfork::MonadNine,
+            MonadHardfork::MonadTen,
+            MonadHardfork::MonadNext,
+        ] {
+            let result = run_same_transaction_delegated_call(spec, STAKING_ADDRESS, input.clone());
+            let authority = result
+                .state
+                .get(&Address::from([0x22; 20]))
+                .expect("authority should be in output state");
+            assert_eq!(
+                authority.info.code.as_ref().and_then(Bytecode::eip7702_address),
+                Some(STAKING_ADDRESS),
+                "authorization should survive the reverted call on {spec:?}"
+            );
+            assert!(
+                matches!(&result.result, ExecutionResult::Revert { output, .. } if output.is_empty()),
+                "delegated staking call should revert on {spec:?}, got {:?}",
+                result.result
+            );
+        }
+    }
+
+    #[test]
+    fn test_same_transaction_delegated_reserve_balance_call_reverts() {
+        let input = Bytes::copy_from_slice(&DIPPED_INTO_RESERVE_SELECTOR);
+        for spec in [MonadHardfork::MonadNine, MonadHardfork::MonadTen, MonadHardfork::MonadNext] {
+            let result =
+                run_same_transaction_delegated_call(spec, RESERVE_BALANCE_ADDRESS, input.clone());
+            let authority = result
+                .state
+                .get(&Address::from([0x22; 20]))
+                .expect("authority should be in output state");
+            assert_eq!(
+                authority.info.code.as_ref().and_then(Bytecode::eip7702_address),
+                Some(RESERVE_BALANCE_ADDRESS),
+                "authorization should survive the reverted call on {spec:?}"
+            );
+            assert!(
+                matches!(&result.result, ExecutionResult::Revert { output, .. } if output.is_empty()),
+                "delegated reserve-balance call should revert on {spec:?}, got {:?}",
+                result.result
+            );
+        }
+    }
+
+    #[test]
+    fn reserve_tracker_observes_same_transaction_sender_delegation() {
+        let sender = Address::from([0x11; 20]);
+        let target = Address::from([0x22; 20]);
+        let delegated_address = Address::from([0x33; 20]);
+        let sender_account = AccountInfo { balance: U256::from(12), ..Default::default() };
+        let tx_nonce = sender_account.nonce;
+        let authorization_nonce =
+            tx_nonce.checked_add(1).expect("sender nonce should have a successor");
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(sender, sender_account);
+        db.insert_account_info(
+            target,
+            AccountInfo::default().with_code(reserve_balance_query_code()),
+        );
+
+        let mut ctx = monad_context_with_db(db);
+        ctx.chain.max_reserve_balance = U256::from(10);
+        let mut evm = ctx.build_monad_with_inspector(NoOpInspector {});
+        evm.ctx().block.basefee = 0;
+
+        let tx = TxEnv::builder()
+            .caller(sender)
+            .to(target)
+            .value(U256::from(3))
+            .nonce(tx_nonce)
+            .gas_limit(100_000)
+            .gas_price(0)
+            .gas_priority_fee(Some(0))
+            .authorization_list(vec![Either::Right(make_recovered_auth_to_with_nonce(
+                sender,
+                delegated_address,
+                authorization_nonce,
+            ))])
+            .build_fill();
+
+        let result = evm.transact(tx).expect("transaction should succeed");
+        let output = result.result.output().expect("contract should return reserve status");
+        assert_eq!(output[31], 1, "sender delegation must be visible to reserve tracking");
+        let sender_account = result.state.get(&sender).expect("sender should be in output state");
+        assert_eq!(
+            sender_account.info.code.as_ref().and_then(Bytecode::eip7702_address),
+            Some(delegated_address)
+        );
     }
 
     #[test]

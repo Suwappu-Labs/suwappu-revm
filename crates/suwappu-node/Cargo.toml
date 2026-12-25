@@ -33,7 +33,7 @@ suwappu-revm = { path = "../suwappu-revm", default-features = false, features = 
 ] }
 
 # revm types (re-exported by suwappu-revm but used directly here)
-revm = { version = "34.0.0", default-features = false, features = ["std"] }
+revm = { workspace = true, features = ["std"] }
 
 # HTTP server
 axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio"] }

@@ -1,29 +1,50 @@
 # Suwappu REVM
 
-[![Crates.io](https://img.shields.io/crates/v/monad-revm.svg)](https://crates.io/crates/monad-revm)
-[![Documentation](https://docs.rs/monad-revm/badge.svg)](https://docs.rs/monad-revm)
-[![License](https://img.shields.io/crates/l/monad-revm.svg)](LICENSE)
+Fork of [`monad-revm`](https://github.com/category-labs/monad-revm) (last merged: v0.8.0) that adds
+the Suwappu precompiles: ML-DSA-65 verify at `0x0101` and BLAKE3 at `0x0102`. See
+[CHANGELOG.md](CHANGELOG.md) for the behaviour that changed with each merge.
 
-`monad-revm` extends [revm](https://github.com/bluealloy/revm) with Monad-specific execution semantics: gas model changes, repriced precompiles, full staking precompile support, and the Monad reserve-balance precompile.
+`monad-revm` extends [revm](https://github.com/bluealloy/revm) with Monad-specific execution
+semantics: gas model changes, repriced precompiles, MIP-3 memory accounting, MIP-8 page-ified
+storage accounting, Monad staking, and the Monad reserve-balance precompile.
 
 ## EVM Compatibility
 
 | Component | Version |
 |-----------|---------|
-| **revm** | v34.0.0 |
-| **Monad spec** | `MONAD_NINE` (Osaka-compatible with Monad-specific exclusions) |
+| **revm** | v43.0.0 |
+| **Supported Monad specs** | `MonadEight`, `MonadNine`, `MonadTen`, `MonadNext` |
+| **Ethereum foundation** | Prague for `MonadEight`; Osaka for `MonadNine`, `MonadTen`, and `MonadNext` |
+| **Default Monad spec** | `MonadNine` (upstream: `MonadTen`) |
+
+### Hardfork schedule
+
+| Network | Chain ID | `MonadEight` | `MonadNine` | `MonadTen` | `MonadNext` |
+|---------|----------|--------------|-------------|------------|-------------|
+| Mainnet | `143` | 2025-11-20 14:30 UTC | 2026-03-19 14:30 UTC | 2026-09-02 14:30 UTC | Unscheduled |
+| Testnet | `10143` | 2025-11-19 14:30 UTC | 2026-03-10 14:30 UTC | 2026-08-12 14:30 UTC | Unscheduled |
+
+Use `MonadHardfork::from_chain_and_timestamp(chain_id, timestamp)` to resolve a known network.
+Mainnet and testnet timestamps at or after their respective `MonadTen` activations resolve to
+`MonadTen`; unknown chain IDs return `None`.
+`Context::monad()` defaults to `MonadNine` and does not perform schedule lookup. Opt into `MonadTen`
+with `MonadCfgEnv::new_with_spec`.
 
 ## What Monad Changes
 
 ### Gas model
 
-Monad uses a different cold-access model and no gas refunds.
+Monad uses a different cold-access model and charges transactions against their full gas limit.
 
 | Access Type | Ethereum | Monad |
 |-------------|----------|-------|
 | Cold storage (`SLOAD`) | 2,100 | 8,100 |
 | Cold account (`BALANCE`, `EXTCODE*`, `CALL*`) | 2,600 | 10,100 |
 | Warm access | 100 | 100 |
+
+The caller pays `gas_limit * effective_gas_price`, unused gas is not reimbursed, and the refund
+counter is zeroed. The block beneficiary receives the priority-fee component over the full gas
+limit. Unless explicitly overridden, transactions are capped at 30 million gas.
 
 ### Repriced precompiles
 
@@ -35,6 +56,7 @@ Monad uses a different cold-access model and no gas refunds.
 | `ecPairing` | `0x08` | 45,000 + 34,000/pt | 225,000 + 170,000/pt | 5x |
 | `blake2f` | `0x09` | rounds × 1 | rounds × 2 | 2x |
 | KZG point evaluation | `0x0a` | 50,000 | 200,000 | 4x |
+| P256VERIFY | `0x0100` | 6,900 (Osaka) | 6,900 (`MonadEight`+) | Enabled early |
 
 ### Bytecode and transaction rules
 
@@ -43,6 +65,27 @@ Monad uses a different cold-access model and no gas refunds.
 | Runtime bytecode limit | 24KB | 128KB |
 | Initcode limit | 48KB | 256KB |
 | EIP-4844 blob tx | Supported | Rejected (`Eip4844NotSupported`) |
+| EIP-7702 system authority | Supported | Rejected for the system address |
+| EIP-7702 delegated `CREATE` / `CREATE2` | Supported | Rejected |
+
+### MIP-3 memory model
+
+Monad replaces Ethereum's quadratic memory expansion formula with a linear `words / 2` cost on
+`MonadNine` and later. With the default `memory_limit` feature, memory is pooled across the call
+stack and the effective limit is `min(configured_limit, 8 MiB)`. A lower configured limit remains
+in force; a higher configured value is retained so a transition back to `MonadEight` restores it.
+`MonadEight` uses REVM's configured limit and quadratic memory pricing.
+
+Instruction tables, available and warm precompiles, and the effective memory limit are selected
+for every frame. Nested calls that cross Monad hardfork boundaries restore the parent frame's
+behavior on success, revert, error, and immediate precompile completion.
+
+### MIP-8 page-ified storage
+
+`MonadTen` introduces MIP-8 page-level storage warming and gas accounting. Storage pages contain
+128 consecutive words. Loading any word warms the page, and the first write plus net state growth
+are charged per page. `MonadNine` retains slot-level storage accounting; later hardforks inherit
+the `MonadTen` behavior.
 
 ## Staking Precompile (`0x1000`)
 
@@ -84,9 +127,11 @@ Pool rewards use an accumulator model:
 - `MIN_EXTERNAL_REWARD = 1e9`, `MAX_EXTERNAL_REWARD = 1e25`
 - `ACTIVE_VALSET_SIZE = 200`
 
-See implementation constants in `src/staking/constants.rs`.
+See implementation constants in `crates/monad-revm/src/staking/constants.rs`.
 
 ### Staking API surface in `monad-revm`
+
+The staking precompile is implemented for both read methods and state-mutating user/syscall methods. It is available at `0x1000`.
 
 ### Read methods
 
@@ -141,21 +186,23 @@ See implementation constants in `src/staking/constants.rs`.
 
 Core modules:
 
-- `src/staking/mod.rs`: top-level precompile dispatcher (`run_staking_precompile`) and read handlers.
-- `src/staking/write.rs`: all user write handlers + syscall handlers + selector/payability logic.
-- `src/staking/storage.rs`: exact storage key derivation for all staking namespaces.
-- `src/staking/types.rs`: validator/delegator/withdrawal/list node types.
-- `src/staking/interface.rs`: ABI definitions and selectors.
-- `src/staking/constants.rs`: gas-independent staking constants.
+- `crates/monad-revm/src/staking/mod.rs`: top-level precompile dispatcher and read handlers.
+- `crates/monad-revm/src/staking/write.rs`: user write handlers, syscalls, and payability logic.
+- `crates/monad-revm/src/staking/storage.rs`: storage key derivation for staking namespaces.
+- `crates/monad-revm/src/staking/types.rs`: validator, delegator, withdrawal, and list types.
+- `crates/monad-revm/src/staking/interface.rs`: ABI definitions and selectors.
+- `crates/monad-revm/src/staking/constants.rs`: gas-independent staking constants.
 
 Block lifecycle helpers:
 
-- `src/api/block.rs` exposes `apply_syscall_reward`, `apply_syscall_snapshot`, `apply_syscall_on_epoch_change`, and `apply_epoch_boundary`.
+- `crates/monad-revm/src/api/block.rs` exposes `apply_syscall_reward`, `apply_syscall_snapshot`, `apply_syscall_on_epoch_change`, and `apply_epoch_boundary`.
 - `syscallReward` supports extended calldata (`selector + blockAuthor + reward`) for `SystemCallEvm` environments that cannot attach `msg.value` to system calls.
 
 Reader integration path:
 
 - `run_staking_with_reader(...)` supports environments that do not expose full `ContextTr`, and is used by `alloy-monad-evm` integration.
+- Ordinary direct internal `CALL`s to the native staking address are supported. Top-level and
+  internal calls routed through an EIP-7702 delegated address are rejected.
 
 ## Reserve Balance Precompile (`0x1001`)
 
@@ -163,6 +210,7 @@ Reader integration path:
 
 - Active on `MonadNine` and above.
 - Exposes reserve-balance state during transaction execution.
+- The precompile is available at `0x1001` and returns `None` before MonadNine.
 
 ### Solidity interface
 
@@ -184,6 +232,8 @@ interface IReserveBalance {
 
 - Only direct `CALL` is accepted.
 - `STATICCALL`, `DELEGATECALL`, and `CALLCODE` are rejected.
+- Ordinary direct internal `CALL`s to `0x1001` are supported. Top-level and internal calls routed
+  through an EIP-7702 delegated address are rejected.
 - Calldata must be exactly the 4-byte selector.
 - Nonzero `msg.value` is rejected.
 
@@ -192,6 +242,21 @@ Error behavior matches the canonical Monad implementation:
 - Unknown or short selector: `"method not supported"`
 - Nonzero value: `"value is nonzero"`
 - Extra calldata beyond the selector: `"input is invalid"`
+
+### Chain context and tracker lifecycle
+
+Canonical reserve-balance decisions require a populated `MonadChainContext`: the combined senders
+and authorities from the parent and grandparent blocks, current-block senders and authorization
+lists, the current transaction index, and the applicable maximum reserve balance. The default
+context is intentionally empty and is not sufficient to reproduce historical block execution.
+The default maximum reserve balance is 10 MON.
+
+The standard transaction handler initializes and clears `ReserveBalanceTracker` at transaction
+boundaries. Embedders that execute a synthetic transaction as an enclosing call must set
+`MonadJournalTr::set_preserve_reserve_balance_tracker(true)` only for that synthetic execution and
+restore it to `false` before the next ordinary transaction. If the backing fork, journal state, or
+chain metadata is replaced while a tracker is preserved, call `ReserveBalanceTracker::rebase` with
+the replacement state and `MonadChainContext`; cached thresholds must not cross that boundary.
 
 ## Suwappu bridge: destination PQ verifier
 
@@ -274,14 +339,8 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-monad-revm = { git = "https://github.com/category-labs/monad-revm", branch = "main" }
-```
-
-Or from crates.io:
-
-```toml
-[dependencies]
-monad-revm = "0.1"
+suwappu-revm = { git = "https://github.com/Suwappu-Labs/suwappu-revm", rev = "<commit>" }
+revm = "43.0.0"
 ```
 
 ## Usage
@@ -289,31 +348,44 @@ monad-revm = "0.1"
 ### Basic example
 
 ```rust
-use monad_revm::{MonadBuilder, DefaultMonad};
+use suwappu_revm::{monad_context_with_db, MonadBuilder};
 use revm::{
-    context::{Context, TxEnv},
+    context::TxEnv,
     database::InMemoryDB,
+    primitives::{Address, TxKind, U256},
+    state::AccountInfo,
     ExecuteEvm,
 };
 
-let ctx = Context::monad();
-let mut evm = ctx.build_monad();
+let caller = Address::from([0x11; 20]);
+let recipient = Address::from([0x22; 20]);
+
+let mut db = InMemoryDB::default();
+db.insert_account_info(
+    caller,
+    AccountInfo { balance: U256::from(1_000_000), ..Default::default() },
+);
+
+let context = monad_context_with_db(db);
+let mut evm = context.build_monad();
 
 let tx = TxEnv::builder()
-    .caller(caller_address)
-    .to(contract_address)
-    .value(U256::from(1000))
-    .gas_limit(100_000)
-    .gas_price(1_000_000_000)
+    .caller(caller)
+    .kind(TxKind::Call(recipient))
+    .gas_limit(21_000)
+    .gas_price(1)
     .build_fill();
 
-let result = evm.transact(tx).expect("Transaction failed");
+let result = evm.transact(tx).expect("transaction should execute");
 ```
+
+The same program is available as
+[`basic.rs`](crates/suwappu-revm/examples/basic.rs).
 
 ### With inspector
 
 ```rust
-use monad_revm::{MonadBuilder, DefaultMonad};
+use suwappu_revm::{MonadBuilder, DefaultMonad};
 use revm::{context::Context, inspector::NoOpInspector};
 
 let ctx = Context::monad();
@@ -323,58 +395,87 @@ let mut evm = ctx.build_monad_with_inspector(NoOpInspector {});
 ### With custom database
 
 ```rust
-use monad_revm::{MonadBuilder, DefaultMonad};
-use revm::context::Context;
+use suwappu_revm::{monad_context_with_db, MonadBuilder};
 
 let db = MyCustomDatabase::new();
-let ctx = Context::monad().with_db(db);
-let mut evm = ctx.build_monad();
+let context = monad_context_with_db(db);
+let mut evm = context.build_monad();
 ```
 
 ## Architecture
 
 ```text
-monad-revm/
+suwappu-revm/
 ├── crates/
-│   └── monad-revm/
+│   ├── suwappu-node/
+│   └── suwappu-revm/
+│       ├── Cargo.toml
+│       ├── LICENSE
+│       ├── examples/
+│       │   └── basic.rs
 │       └── src/
 │           ├── lib.rs
-│           ├── spec.rs
+│           ├── chain.rs
 │           ├── cfg.rs
+│           ├── evm.rs
 │           ├── handler.rs
 │           ├── instructions.rs
+│           ├── journal.rs
+│           ├── memory/
+│           │   ├── mod.rs
+│           │   └── opcodes.rs
 │           ├── precompiles.rs
-│           ├── evm.rs
+│           ├── reserve_balance/
+│           │   ├── abi.rs
+│           │   ├── error.rs
+│           │   ├── interface.rs
+│           │   ├── mod.rs
+│           │   └── tracker.rs
+│           ├── spec.rs
 │           ├── api/
 │           │   ├── block.rs
 │           │   ├── builder.rs
 │           │   ├── exec.rs
 │           │   └── default_ctx.rs
 │           └── staking/
+│               ├── constants.rs
 │               ├── mod.rs
 │               ├── write.rs
 │               ├── abi.rs
 │               ├── interface.rs
 │               ├── storage.rs
 │               └── types.rs
+├── CHANGELOG.md
+├── LICENSE
+├── README.md
 └── Cargo.toml
 ```
 
 ## Feature flags
 
-- `serde`: Enable serialization for `MonadSpecId`.
-- `alloy-evm`: Enable integration with `alloy_evm::precompiles::PrecompilesMap`.
+- `std`: Enable standard-library support for `monad-revm`, `revm`, and `alloy-sol-types` (default).
+  With `default-features = false`, `monad-revm` is `no_std` and uses `alloc`.
+- `serde`: Enable serialization for `MonadHardfork` and forward `serde` support to `revm`.
+- `memory_limit`: Enable pooled memory accounting and MonadNine's 8 MiB protocol cap (default).
+  MIP-3 linear pricing remains active when this feature is disabled, but the cap is not enforced.
+- `optional_balance_check`, `optional_block_gas_limit`, `optional_no_base_fee`: Forward the matching optional execution controls to `revm`.
+- `c-kzg`, `secp256k1`, `portable`, `blst`: Forward the matching cryptography/portability features to `revm`.
+- `dev`: Enable development-oriented optional execution controls used by tests and local integrations.
 
 ## Integration layers
 
 - [`alloy-monad-evm`](https://github.com/category-labs/alloy-monad-evm): Alloy `Evm` / `EvmFactory` wrapper over `monad-revm`.
-- [`monad-foundry`](https://github.com/category-labs/foundry/tree/monad): Foundry integration (Forge/Anvil/Cast/Chisel).
+- [Foundry Monad integration](https://github.com/foundry-rs/foundry/pull/15343): Forge, Anvil, Cast, and Chisel support.
+
+## Release coordination
+
+`monad-revm`, `alloy-monad-evm`, and Foundry's Monad integration must move together when porting to a new upstream Foundry/revm/alloy stack. Keep downstream consumers pinned to matching integration refs during a port, then update them to the merged commits or immutable release tags before retiring temporary integration refs.
 
 ## References
 
 - [Monad opcode pricing](https://docs.monad.xyz/developer-essentials/opcode-pricing)
 - [Monad precompiles](https://docs.monad.xyz/developer-essentials/precompiles)
-- [Monad staking precompile docs](https://docs.monad.xyz/developer-essentials/staking/staking-precompile)
+- [Monad staking API](https://docs.monad.xyz/reference/staking/api)
 
 ## Supply chain / Security
 
@@ -419,6 +520,6 @@ API (`publish_results: false`), so there is no public Scorecard badge.
 
 ## License
 
-Revm is licensed under MIT License.
+`monad-revm` is licensed under the MIT License.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in these crates by you, shall be licensed as above, without any additional terms or conditions.

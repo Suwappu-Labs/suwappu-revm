@@ -1,11 +1,11 @@
-//! MIP-3: Linear memory cost model with 8 MB pooled transaction limit.
+//! MIP-3 linear memory costs with a feature-gated 8 MiB pooled transaction limit.
 //!
 //! Replaces the Ethereum quadratic memory cost formula (`3·n + n²/512`) with
-//! a linear formula (`n / 2`, where n = word count) and enforces an 8 MB
-//! global memory cap shared across the call stack.
+//! a linear formula (`n / 2`, where n = word count). With the `memory_limit`
+//! feature, MonadNine and later enforce an 8 MiB global cap shared across the call stack.
 //!
-//! The 8 MB limit and memory pooling are handled by REVM's existing
-//! [`SharedMemory`] infrastructure — see [`crate::cfg`] for the limit value.
+//! The 8 MiB limit and memory pooling are handled by REVM's existing
+//! `SharedMemory` infrastructure — see [`crate::cfg`] for the limit value.
 //!
 //! This module provides a custom `monad_resize_memory` function and
 //! replacement opcode handlers that use the linear cost model.
@@ -18,7 +18,7 @@ use revm::interpreter::{
 
 /// MIP-3 memory expansion cost: `num_words / 2`.
 ///
-/// For 8 MB (262 144 words) the total cost is 131 072 gas.
+/// For 8 MiB (262 144 words) the total cost is 131 072 gas.
 #[inline]
 pub const fn monad_memory_cost(num_words: usize) -> u64 {
     (num_words as u64) >> 1
@@ -29,8 +29,8 @@ pub const fn monad_memory_cost(num_words: usize) -> u64 {
 /// Drop-in replacement for [`revm::interpreter::interpreter::resize_memory`]
 /// that charges `new_words >> 1` instead of `3·n + n²/512`.
 ///
-/// The 8 MB pooled limit is still enforced by the `memory_limit` feature
-/// through [`MemoryTr::limit_reached`].
+/// The 8 MiB pooled limit is still enforced by the `memory_limit` feature
+/// through `MemoryTr::limit_reached`.
 #[inline]
 pub fn monad_resize_memory<Memory: MemoryTr>(
     gas: &mut Gas,
@@ -39,7 +39,7 @@ pub fn monad_resize_memory<Memory: MemoryTr>(
     len: usize,
 ) -> Result<(), InstructionResult> {
     #[cfg(feature = "memory_limit")]
-    if memory.limit_reached(offset, len) {
+    if memory.limit_reached(num_words(offset.saturating_add(len))) {
         return Err(InstructionResult::MemoryLimitOOG);
     }
 
@@ -64,7 +64,7 @@ fn monad_resize_memory_cold<Memory: MemoryTr>(
     let delta =
         unsafe { gas.memory_mut().set_words_num(new_num_words, total_cost).unwrap_unchecked() };
 
-    if !gas.record_cost(delta) {
+    if !gas.record_regular_cost(delta) {
         return Err(InstructionResult::MemoryOOG);
     }
     memory.resize(new_num_words * 32);
@@ -73,21 +73,15 @@ fn monad_resize_memory_cold<Memory: MemoryTr>(
 
 /// Resizes interpreter memory using the MIP-3 linear cost model.
 ///
-/// Halts the interpreter and returns `$ret` on failure.
+/// Returns the interpreter error on failure.
 macro_rules! resize_memory_mip3 {
     ($interpreter:expr, $offset:expr, $len:expr) => {
-        resize_memory_mip3!($interpreter, $offset, $len, ())
-    };
-    ($interpreter:expr, $offset:expr, $len:expr, $ret:expr) => {
-        if let Err(result) = $crate::memory::monad_resize_memory(
+        $crate::memory::monad_resize_memory(
             &mut $interpreter.gas,
             &mut $interpreter.memory,
             $offset,
             $len,
-        ) {
-            $interpreter.halt(result);
-            return $ret;
-        }
+        )?;
     };
 }
 
@@ -107,7 +101,7 @@ mod tests {
         assert_eq!(monad_memory_cost(2), 1);
         // 10 words → 5 gas
         assert_eq!(monad_memory_cost(10), 5);
-        // 8 MB = 262_144 words → 131_072 gas
+        // 8 MiB = 262_144 words → 131_072 gas
         assert_eq!(monad_memory_cost(262_144), 131_072);
     }
 
@@ -123,7 +117,7 @@ mod tests {
 
     #[test]
     fn test_monad_vs_eth_memory_cost() {
-        // Ethereum cost at 8 MB (262_144 words):
+        // Ethereum cost at 8 MiB (262_144 words):
         // 3 * 262_144 + 262_144² / 512 = 786_432 + 134_217_728 = 135_004_160
         let eth_cost = 3u64 * 262_144 + (262_144u64 * 262_144) / 512;
         let monad_cost = monad_memory_cost(262_144);

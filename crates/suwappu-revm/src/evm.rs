@@ -1,16 +1,14 @@
 // MonadEvm - wrapper around base Evm with Monad-specific types.
 use crate::{
-    instructions::{monad_instructions, MonadInstructions},
+    api::exec::MonadContextTr,
+    instructions::{monad_instructions, MonadInstructionProvider, MonadInstructions},
     precompiles::MonadPrecompiles,
-    MonadSpecId,
+    MonadJournalTr,
 };
 use revm::{
     context::{Cfg, ContextError, ContextSetters, Evm, FrameStack},
-    context_interface::ContextTr,
-    handler::{
-        evm::FrameTr, instructions::InstructionProvider, EthFrame, EvmTr, FrameInitOrResult,
-        ItemOrResult, PrecompileProvider,
-    },
+    context_interface::{ContextTr, JournalTr},
+    handler::{evm::FrameTr, EthFrame, EvmTr, FrameInitOrResult, ItemOrResult, PrecompileProvider},
     inspector::{InspectorEvmTr, JournalExt},
     interpreter::{interpreter::EthInterpreter, InterpreterResult},
     Database, Inspector,
@@ -28,7 +26,7 @@ pub struct MonadEvm<
 
 impl<CTX, INSP> MonadEvm<CTX, INSP, MonadInstructions<CTX>, MonadPrecompiles>
 where
-    CTX: ContextTr<Cfg: Cfg<Spec = MonadSpecId>>,
+    CTX: MonadContextTr,
 {
     /// Create a new Monad EVM with custom gas costs and precompiles.
     pub fn new(ctx: CTX, inspector: INSP) -> Self {
@@ -62,8 +60,8 @@ impl<CTX, INSP, I, P> MonadEvm<CTX, INSP, I, P> {
 
 impl<CTX, INSP, I, P> InspectorEvmTr for MonadEvm<CTX, INSP, I, P>
 where
-    CTX: ContextTr<Journal: JournalExt> + ContextSetters,
-    I: InstructionProvider<Context = CTX, InterpreterTypes = EthInterpreter>,
+    CTX: MonadContextTr<Journal: JournalExt> + ContextSetters,
+    I: MonadInstructionProvider<Context = CTX, InterpreterTypes = EthInterpreter>,
     P: PrecompileProvider<CTX, Output = InterpreterResult>,
     INSP: Inspector<CTX, I::InterpreterTypes>,
 {
@@ -98,8 +96,8 @@ where
 
 impl<CTX, INSP, I, P> EvmTr for MonadEvm<CTX, INSP, I, P, EthFrame<EthInterpreter>>
 where
-    CTX: ContextTr,
-    I: InstructionProvider<Context = CTX, InterpreterTypes = EthInterpreter>,
+    CTX: MonadContextTr,
+    I: MonadInstructionProvider<Context = CTX, InterpreterTypes = EthInterpreter>,
     P: PrecompileProvider<CTX, Output = InterpreterResult>,
 {
     type Context = CTX;
@@ -128,11 +126,23 @@ where
 
     fn frame_init(
         &mut self,
-        frame_input: <Self::Frame as FrameTr>::FrameInit,
+        mut frame_input: <Self::Frame as FrameTr>::FrameInit,
     ) -> Result<
         ItemOrResult<&mut Self::Frame, <Self::Frame as FrameTr>::FrameResult>,
         ContextError<<<Self::Context as ContextTr>::Db as Database>::Error>,
     > {
+        let spec = self.0.ctx.cfg().spec();
+        if self.0.frame_stack.index().is_none() {
+            self.0.instruction.set_spec(spec);
+        }
+        self.0.ctx.journal_mut().set_monad_spec(spec);
+        self.0.instruction.enter_frame(spec);
+        let precompiles_changed = self.0.precompiles.set_spec(spec);
+        let precompiles_empty = self.0.ctx.journal().precompile_addresses().is_empty();
+        if precompiles_changed || precompiles_empty {
+            self.0.ctx.journal_mut().warm_precompiles(self.0.precompiles.warm_addresses());
+        }
+        frame_input.memory.set_memory_limit(self.0.ctx.cfg().memory_limit());
         self.0.frame_init(frame_input)
     }
 
@@ -152,6 +162,50 @@ where
         Option<<Self::Frame as FrameTr>::FrameResult>,
         ContextError<<<Self::Context as ContextTr>::Db as Database>::Error>,
     > {
-        self.0.frame_return_result(result)
+        let result = self.0.frame_return_result(result)?;
+        let parent_spec = self
+            .0
+            .frame_stack
+            .index()
+            .map(|_| self.0.frame_stack.get().interpreter.runtime_flag.spec_id);
+        if let Some(spec) = self.0.instruction.return_from_frame(parent_spec) {
+            self.0.ctx.journal_mut().set_monad_spec(spec);
+            if self.0.precompiles.set_spec(spec) {
+                self.0.ctx.journal_mut().warm_precompiles(self.0.precompiles.warm_addresses());
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        api::{
+            builder::MonadBuilder,
+            default_ctx::{DefaultMonad, MonadContext},
+        },
+        reserve_balance::abi::RESERVE_BALANCE_ADDRESS,
+        staking::storage::STAKING_ADDRESS,
+    };
+    use revm::{
+        context_interface::{ContextTr, JournalTr},
+        database::EmptyDB,
+        handler::system_call::SystemCallEvm,
+        precompile::u64_to_address,
+    };
+
+    #[test]
+    fn test_fresh_system_call_warms_precompiles() {
+        let mut evm = MonadContext::<EmptyDB>::monad().build_monad();
+        assert!(evm.0.ctx.journal().precompile_addresses().is_empty());
+
+        evm.system_call_one(STAKING_ADDRESS, Default::default())
+            .expect("fresh system call should execute");
+
+        let precompiles = evm.0.ctx.journal().precompile_addresses();
+        assert!(precompiles.contains(&u64_to_address(1)));
+        assert!(precompiles.contains(&STAKING_ADDRESS));
+        assert!(precompiles.contains(&RESERVE_BALANCE_ADDRESS));
     }
 }

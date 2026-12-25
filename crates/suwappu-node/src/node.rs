@@ -359,9 +359,9 @@ impl SuwappuNode {
             .build_fill();
 
         match evm.transact_commit(tx) {
-            Ok(ExecutionResult::Success { gas_used, .. }) => {
+            Ok(ExecutionResult::Success { gas, .. }) => {
                 // gas used + 20% buffer, capped at DEFAULT_GAS_LIMIT.
-                let estimate = (gas_used as u128 * 12 / 10) as u64;
+                let estimate = (gas.tx_gas_used() as u128 * 12 / 10) as u64;
                 Ok(estimate.min(DEFAULT_GAS_LIMIT))
             }
             Ok(ExecutionResult::Revert { output, .. }) => {
@@ -454,15 +454,15 @@ impl SuwappuNode {
 
         // ── Map execution result to receipt ─────────────────────────────────
         let (status, gas_used, contract_addr) = match exec_result {
-            Ok(ExecutionResult::Success { gas_used, output, .. }) => {
+            Ok(ExecutionResult::Success { gas, output, .. }) => {
                 let caddr = match output {
                     Output::Create(_, Some(a)) => Some(a),
                     _ => None,
                 };
-                (1u8, gas_used, caddr)
+                (1u8, gas.tx_gas_used(), caddr)
             }
-            Ok(ExecutionResult::Revert { gas_used, .. }) => (0u8, gas_used, None),
-            Ok(ExecutionResult::Halt { gas_used, .. }) => (0u8, gas_used, None),
+            Ok(ExecutionResult::Revert { gas, .. }) => (0u8, gas.tx_gas_used(), None),
+            Ok(ExecutionResult::Halt { gas, .. }) => (0u8, gas.tx_gas_used(), None),
             Err(e) => {
                 // Validation error (nonce mismatch, insufficient balance, etc.) —
                 // DB was already restored above, return an RPC error.

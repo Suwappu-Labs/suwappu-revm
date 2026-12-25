@@ -1,6 +1,12 @@
-//! Monad journal wrapper with reserve-balance tracking.
+//! Monad journal wrapper with reserve-balance and page-access tracking.
 
-use crate::reserve_balance::tracker::ReserveBalanceTracker;
+use crate::{
+    page::{PageAccessTracker, StoragePageKey},
+    reserve_balance::tracker::ReserveBalanceTracker,
+    MonadHardfork,
+};
+use alloc::{vec, vec::Vec};
+use core::ops::{Deref, DerefMut};
 use revm::{
     bytecode::Bytecode,
     context::{journal::JournalInner, Journal},
@@ -14,11 +20,11 @@ use revm::{
     database_interface::Database,
     inspector::JournalExt,
     primitives::{
-        hardfork::SpecId, Address, HashMap, HashSet, Log, StorageKey, StorageValue, B256, U256,
+        hardfork::SpecId, Address, AddressMap, AddressSet, HashSet, Log, StorageKey, StorageValue,
+        B256, U256,
     },
     state::{Account, EvmState},
 };
-use std::ops::{Deref, DerefMut};
 
 /// Monad journal extension used by reserve-balance-aware execution.
 pub trait MonadJournalTr: JournalTr<State = EvmState> {
@@ -27,6 +33,30 @@ pub trait MonadJournalTr: JournalTr<State = EvmState> {
 
     /// Returns the reserve-balance tracker mutably.
     fn reserve_balance_mut(&mut self) -> &mut ReserveBalanceTracker;
+
+    /// Returns the active Monad hardfork for journal-specific behavior.
+    fn monad_spec(&self) -> MonadHardfork;
+
+    /// Updates the active Monad hardfork for journal-specific behavior.
+    fn set_monad_spec(&mut self, spec: MonadHardfork);
+
+    /// Returns the MIP-8 page access tracker.
+    fn page_access(&self) -> &PageAccessTracker;
+
+    /// Returns the MIP-8 page access tracker mutably.
+    fn page_access_mut(&mut self) -> &mut PageAccessTracker;
+
+    /// Returns whether transaction boundaries preserve the reserve-balance tracker.
+    fn preserves_reserve_balance_tracker(&self) -> bool {
+        false
+    }
+
+    /// Sets whether transaction boundaries preserve the reserve-balance tracker.
+    ///
+    /// This is intended for synthetic transactions that model an internal call while retaining
+    /// the enclosing protocol transaction's reserve-balance state. Restore this to `false` before
+    /// executing the next ordinary transaction.
+    fn set_preserve_reserve_balance_tracker(&mut self, _preserve: bool) {}
 }
 
 /// Monad journal wrapper.
@@ -34,6 +64,9 @@ pub trait MonadJournalTr: JournalTr<State = EvmState> {
 pub struct MonadJournal<DB: Database> {
     inner: Journal<DB>,
     reserve_balance: ReserveBalanceTracker,
+    preserve_reserve_balance_tracker: bool,
+    monad_spec: MonadHardfork,
+    page_access: PageAccessTracker,
 }
 
 impl<DB: Database> MonadJournal<DB> {
@@ -48,7 +81,23 @@ impl<DB: Database> MonadJournal<DB> {
         inner: JournalInner<JournalEntry>,
         reserve_balance: ReserveBalanceTracker,
     ) -> Self {
-        Self { inner: Journal::new_with_inner(database, inner), reserve_balance }
+        Self {
+            inner: Journal::new_with_inner(database, inner),
+            reserve_balance,
+            preserve_reserve_balance_tracker: false,
+            monad_spec: MonadHardfork::default(),
+            page_access: PageAccessTracker::default(),
+        }
+    }
+
+    #[inline]
+    const fn page_access_enabled(&self) -> bool {
+        MonadHardfork::MonadTen.is_enabled_in(self.monad_spec)
+    }
+
+    #[inline]
+    fn page_key(address: Address, key: StorageKey) -> StoragePageKey {
+        StoragePageKey::from_slot(address, key)
     }
 
     fn on_transfer(&mut self, from: Address, to: Address) {
@@ -66,6 +115,7 @@ impl<DB: Database> MonadJournal<DB> {
             .flatten()
             .flat_map(reverted_addresses_from_entry)
             .collect();
+        self.page_access.checkpoint_revert();
         self.inner.checkpoint_revert(checkpoint);
         self.reserve_balance.on_checkpoint_revert(reverted_addresses, &self.inner.state);
     }
@@ -93,19 +143,35 @@ impl<DB: Database> MonadJournalTr for MonadJournal<DB> {
     fn reserve_balance_mut(&mut self) -> &mut ReserveBalanceTracker {
         &mut self.reserve_balance
     }
+
+    fn monad_spec(&self) -> MonadHardfork {
+        self.monad_spec
+    }
+
+    fn set_monad_spec(&mut self, spec: MonadHardfork) {
+        self.monad_spec = spec;
+    }
+
+    fn page_access(&self) -> &PageAccessTracker {
+        &self.page_access
+    }
+
+    fn page_access_mut(&mut self) -> &mut PageAccessTracker {
+        &mut self.page_access
+    }
+
+    fn preserves_reserve_balance_tracker(&self) -> bool {
+        self.preserve_reserve_balance_tracker
+    }
+
+    fn set_preserve_reserve_balance_tracker(&mut self, preserve: bool) {
+        self.preserve_reserve_balance_tracker = preserve;
+    }
 }
 
 impl<DB: Database> JournalExt for MonadJournal<DB> {
     fn journal(&self) -> &[JournalEntry] {
         &self.inner.journal
-    }
-
-    fn evm_state(&self) -> &EvmState {
-        &self.inner.state
-    }
-
-    fn evm_state_mut(&mut self) -> &mut EvmState {
-        &mut self.inner.state
     }
 }
 
@@ -118,7 +184,13 @@ impl<DB: Database> JournalTr for MonadJournal<DB> {
         DB: 'a;
 
     fn new(database: DB) -> Self {
-        Self { inner: Journal::new(database), reserve_balance: ReserveBalanceTracker::default() }
+        Self {
+            inner: Journal::new(database),
+            reserve_balance: ReserveBalanceTracker::default(),
+            preserve_reserve_balance_tracker: false,
+            monad_spec: MonadHardfork::default(),
+            page_access: PageAccessTracker::default(),
+        }
     }
 
     fn db(&self) -> &Self::Database {
@@ -129,12 +201,20 @@ impl<DB: Database> JournalTr for MonadJournal<DB> {
         self.inner.db_mut()
     }
 
+    fn db_and_state(&self) -> (&Self::Database, &Self::State) {
+        self.inner.db_and_state()
+    }
+
+    fn db_and_state_mut(&mut self) -> (&mut Self::Database, &mut Self::State) {
+        self.inner.db_and_state_mut()
+    }
+
     fn sload(
         &mut self,
         address: Address,
         key: StorageKey,
     ) -> Result<StateLoad<StorageValue>, <Self::Database as Database>::Error> {
-        self.inner.sload(address, key)
+        self.sload_skip_cold_load(address, key, false).map_err(JournalLoadError::unwrap_db_error)
     }
 
     fn sstore(
@@ -143,7 +223,8 @@ impl<DB: Database> JournalTr for MonadJournal<DB> {
         key: StorageKey,
         value: StorageValue,
     ) -> Result<StateLoad<SStoreResult>, <Self::Database as Database>::Error> {
-        self.inner.sstore(address, key, value)
+        self.sstore_skip_cold_load(address, key, value, false)
+            .map_err(JournalLoadError::unwrap_db_error)
     }
 
     fn tload(&mut self, address: Address, key: StorageKey) -> StorageValue {
@@ -178,7 +259,10 @@ impl<DB: Database> JournalTr for MonadJournal<DB> {
         Ok(result)
     }
 
-    fn warm_access_list(&mut self, access_list: HashMap<Address, HashSet<StorageKey>>) {
+    fn warm_access_list(&mut self, access_list: AddressMap<HashSet<StorageKey>>) {
+        if self.page_access_enabled() {
+            self.page_access.warm_access_list(&access_list);
+        }
         self.inner.warm_access_list(access_list)
     }
 
@@ -186,16 +270,20 @@ impl<DB: Database> JournalTr for MonadJournal<DB> {
         self.inner.warm_coinbase_account(address)
     }
 
-    fn warm_precompiles(&mut self, precompiles: HashSet<Address>) {
+    fn warm_precompiles(&mut self, precompiles: &AddressSet) {
         self.inner.warm_precompiles(precompiles)
     }
 
-    fn precompile_addresses(&self) -> &HashSet<Address> {
+    fn precompile_addresses(&self) -> &AddressSet {
         self.inner.precompile_addresses()
     }
 
     fn set_spec_id(&mut self, spec_id: SpecId) {
         self.inner.set_spec_id(spec_id)
+    }
+
+    fn set_eip7708_config(&mut self, disabled: bool, delayed_burn_disabled: bool) {
+        self.inner.set_eip7708_config(disabled, delayed_burn_disabled)
     }
 
     fn touch_account(&mut self, address: Address) {
@@ -264,7 +352,10 @@ impl<DB: Database> JournalTr for MonadJournal<DB> {
         &mut self,
         address: Address,
         skip_cold_load: bool,
-    ) -> Result<StateLoad<Self::JournaledAccount<'_>>, <Self::Database as Database>::Error> {
+    ) -> Result<
+        StateLoad<Self::JournaledAccount<'_>>,
+        JournalLoadError<<Self::Database as Database>::Error>,
+    > {
         self.inner.load_account_mut_skip_cold_load(address, skip_cold_load)
     }
 
@@ -291,10 +382,12 @@ impl<DB: Database> JournalTr for MonadJournal<DB> {
     }
 
     fn checkpoint(&mut self) -> JournalCheckpoint {
+        self.page_access.checkpoint();
         self.inner.checkpoint()
     }
 
     fn checkpoint_commit(&mut self) {
+        self.page_access.checkpoint_commit();
         self.inner.checkpoint_commit()
     }
 
@@ -315,7 +408,15 @@ impl<DB: Database> JournalTr for MonadJournal<DB> {
         balance: U256,
         spec_id: SpecId,
     ) -> Result<JournalCheckpoint, TransferError> {
-        let checkpoint = self.inner.create_account_checkpoint(caller, address, balance, spec_id)?;
+        self.page_access.checkpoint();
+        let checkpoint =
+            match self.inner.create_account_checkpoint(caller, address, balance, spec_id) {
+                Ok(checkpoint) => checkpoint,
+                Err(err) => {
+                    self.page_access.checkpoint_revert();
+                    return Err(err);
+                }
+            };
         self.on_transfer(caller, address);
         Ok(checkpoint)
     }
@@ -326,16 +427,30 @@ impl<DB: Database> JournalTr for MonadJournal<DB> {
 
     fn commit_tx(&mut self) {
         self.inner.commit_tx();
-        self.reserve_balance.clear();
+        self.page_access.clear();
+        if !self.preserve_reserve_balance_tracker {
+            self.reserve_balance.clear();
+        }
     }
 
     fn discard_tx(&mut self) {
+        let reverted_addresses = self.preserve_reserve_balance_tracker.then(|| {
+            self.inner.journal.iter().flat_map(reverted_addresses_from_entry).collect::<Vec<_>>()
+        });
         self.inner.discard_tx();
-        self.reserve_balance.clear();
+        self.page_access.clear();
+        if let Some(reverted_addresses) = reverted_addresses {
+            self.reserve_balance.on_checkpoint_revert(reverted_addresses, &self.inner.state);
+        } else {
+            self.reserve_balance.clear();
+        }
     }
 
     fn finalize(&mut self) -> Self::State {
-        self.reserve_balance.clear();
+        self.page_access.clear();
+        if !self.preserve_reserve_balance_tracker {
+            self.reserve_balance.clear();
+        }
         self.inner.finalize()
     }
 
@@ -346,7 +461,22 @@ impl<DB: Database> JournalTr for MonadJournal<DB> {
         skip_cold_load: bool,
     ) -> Result<StateLoad<StorageValue>, JournalLoadError<<Self::Database as Database>::Error>>
     {
-        self.inner.sload_skip_cold_load(address, key, skip_cold_load)
+        if !self.page_access_enabled() {
+            return self.inner.sload_skip_cold_load(address, key, skip_cold_load);
+        }
+
+        let page_key = Self::page_key(address, key);
+        let is_cold = !self.page_access.is_read_accessed(&page_key);
+        if is_cold && skip_cold_load {
+            return Err(JournalLoadError::ColdLoadSkipped);
+        }
+
+        let storage = self.inner.sload_skip_cold_load(address, key, false)?;
+        if is_cold {
+            self.page_access.mark_read_accessed(page_key);
+        }
+
+        Ok(StateLoad::new(storage.data, is_cold))
     }
 
     fn sstore_skip_cold_load(
@@ -357,7 +487,22 @@ impl<DB: Database> JournalTr for MonadJournal<DB> {
         skip_cold_load: bool,
     ) -> Result<StateLoad<SStoreResult>, JournalLoadError<<Self::Database as Database>::Error>>
     {
-        self.inner.sstore_skip_cold_load(address, key, value, skip_cold_load)
+        if !self.page_access_enabled() {
+            return self.inner.sstore_skip_cold_load(address, key, value, skip_cold_load);
+        }
+
+        let page_key = Self::page_key(address, key);
+        let is_cold = !self.page_access.is_read_accessed(&page_key);
+        if is_cold && skip_cold_load {
+            return Err(JournalLoadError::ColdLoadSkipped);
+        }
+
+        let storage = self.inner.sstore_skip_cold_load(address, key, value, false)?;
+        if is_cold {
+            self.page_access.mark_read_accessed(page_key);
+        }
+
+        Ok(StateLoad::new(storage.data, is_cold))
     }
 
     fn load_account_info_skip_cold_load(
@@ -381,7 +526,7 @@ fn reverted_addresses_from_entry(entry: &JournalEntry) -> Vec<Address> {
         | JournalEntry::StorageChanged { address, .. }
         | JournalEntry::StorageWarmed { address, .. }
         | JournalEntry::TransientStorageChange { address, .. }
-        | JournalEntry::CodeChange { address } => vec![*address],
+        | JournalEntry::CodeChange { address, .. } => vec![*address],
         JournalEntry::BalanceTransfer { from, to, .. } => vec![*from, *to],
         JournalEntry::AccountDestroyed { address, target, .. } => vec![*address, *target],
     }
@@ -390,9 +535,24 @@ fn reverted_addresses_from_entry(entry: &JournalEntry) -> Vec<Address> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{reserve_balance::tracker::ReserveBalanceInit, MonadChainContext, MonadHardfork};
     use revm::{
-        context_interface::journaled_state::JournalCheckpoint, database_interface::EmptyDB,
+        context_interface::journaled_state::JournalCheckpoint,
+        database::{EmptyDB, InMemoryDB},
+        primitives::address,
+        state::AccountInfo,
     };
+
+    fn journal_with_account(spec: MonadHardfork, address: Address) -> MonadJournal<InMemoryDB> {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(address, AccountInfo::default());
+
+        let mut journal = MonadJournal::new(db);
+        journal.set_monad_spec(spec);
+        journal.set_spec_id(spec.into());
+        journal.load_account(address).expect("account should load");
+        journal
+    }
 
     #[test]
     fn checkpoint_revert_without_entries_is_noop() {
@@ -408,8 +568,123 @@ mod tests {
     fn checkpoint_revert_ignores_out_of_bounds_journal_index() {
         let mut journal = MonadJournal::new(EmptyDB::new());
 
-        journal.checkpoint_revert(JournalCheckpoint { log_i: 0, journal_i: 4 });
+        journal.checkpoint_revert(JournalCheckpoint {
+            log_i: 0,
+            journal_i: 4,
+            selfdestructed_i: 0,
+        });
 
         assert!(journal.journal().is_empty());
+    }
+
+    #[test]
+    fn discarded_synthetic_transaction_reverts_tracker_changes() {
+        let sender = Address::from([0x11; 20]);
+        let tracked = Address::from([0x22; 20]);
+        let recipient = Address::from([0x33; 20]);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            tracked,
+            AccountInfo { balance: U256::from(1_000), ..Default::default() },
+        );
+
+        let mut journal = MonadJournal::new(db);
+        let chain = MonadChainContext::default();
+        journal.reserve_balance_mut().init(ReserveBalanceInit {
+            chain: &chain,
+            spec: MonadHardfork::MonadNine,
+            sender,
+            effective_gas_price: 0,
+            gas_limit: 0,
+            sender_is_delegated: false,
+            sender_account: None,
+        });
+        journal.set_preserve_reserve_balance_tracker(true);
+        journal.transfer(tracked, recipient, U256::from(1)).expect("transfer should succeed");
+        assert!(journal.reserve_balance().has_violation());
+
+        journal.discard_tx();
+
+        assert!(!journal.reserve_balance().has_violation());
+        assert!(journal.reserve_balance().tracking_enabled());
+    }
+
+    #[test]
+    fn same_page_sload_is_warm_in_monad_ten() {
+        let address = address!("1234567890123456789012345678901234567890");
+        let mut journal = journal_with_account(MonadHardfork::MonadTen, address);
+
+        let first = journal.sload(address, U256::ZERO).unwrap();
+        let second = journal.sload(address, U256::from(127)).unwrap();
+
+        assert!(first.is_cold);
+        assert!(!second.is_cold);
+    }
+
+    #[test]
+    fn same_page_sload_uses_slot_warmth_before_monad_ten() {
+        let address = address!("1234567890123456789012345678901234567890");
+        let mut journal = journal_with_account(MonadHardfork::MonadNine, address);
+
+        let first = journal.sload(address, U256::ZERO).unwrap();
+        let second = journal.sload(address, U256::from(127)).unwrap();
+
+        assert!(first.is_cold);
+        assert!(second.is_cold);
+    }
+
+    #[test]
+    fn different_page_sload_remains_cold_in_monad_ten() {
+        let address = address!("1234567890123456789012345678901234567890");
+        let mut journal = journal_with_account(MonadHardfork::MonadTen, address);
+
+        let first = journal.sload(address, U256::ZERO).unwrap();
+        let second = journal.sload(address, U256::from(128)).unwrap();
+
+        assert!(first.is_cold);
+        assert!(second.is_cold);
+    }
+
+    #[test]
+    fn access_list_warms_entire_page_in_monad_ten() {
+        let address = address!("1234567890123456789012345678901234567890");
+        let mut journal = journal_with_account(MonadHardfork::MonadTen, address);
+        let mut access_list = AddressMap::default();
+        access_list.insert(address, HashSet::from_iter([U256::ZERO]));
+
+        journal.warm_access_list(access_list);
+
+        assert!(!journal.sload(address, U256::from(127)).unwrap().is_cold);
+    }
+
+    #[test]
+    fn checkpoint_revert_restores_page_warmth() {
+        let address = address!("1234567890123456789012345678901234567890");
+        let mut journal = journal_with_account(MonadHardfork::MonadTen, address);
+        let checkpoint = journal.checkpoint();
+        assert!(journal.sload(address, U256::ZERO).unwrap().is_cold);
+
+        journal.checkpoint_revert(checkpoint);
+
+        assert!(journal.sload(address, U256::from(1)).unwrap().is_cold);
+    }
+
+    #[test]
+    fn transaction_boundary_clears_page_warmth() {
+        let address = address!("1234567890123456789012345678901234567890");
+        let mut journal = journal_with_account(MonadHardfork::MonadTen, address);
+        assert!(journal.sload(address, U256::ZERO).unwrap().is_cold);
+        journal.commit_tx();
+
+        assert!(journal.sload(address, U256::from(1)).unwrap().is_cold);
+    }
+
+    #[test]
+    fn monad_next_inherits_page_warmth_from_monad_ten() {
+        let address = address!("1234567890123456789012345678901234567890");
+        let mut journal = journal_with_account(MonadHardfork::MonadNext, address);
+
+        assert!(journal.sload(address, U256::ZERO).unwrap().is_cold);
+        assert!(!journal.sload(address, U256::from(127)).unwrap().is_cold);
     }
 }

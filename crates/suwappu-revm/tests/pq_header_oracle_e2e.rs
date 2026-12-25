@@ -292,17 +292,12 @@ fn setup(n: usize) -> (Harness, Address, Vec<Validator>) {
     // auto-approved, hits threshold=1 immediately, and the timelock starts.
     let res = h.call(
         registry,
-        IRegistry::proposeEpochTransitionCall {
-            epoch: U256::ZERO,
-            pkHashes: pk_hashes,
-            stakes,
-        }
-        .abi_encode(),
+        IRegistry::proposeEpochTransitionCall { epoch: U256::ZERO, pkHashes: pk_hashes, stakes }
+            .abi_encode(),
     );
     assert!(res.is_success(), "proposeEpochTransition must succeed: {res:?}");
-    let proposal_id =
-        B256::abi_decode(res.output().expect("proposeEpochTransition output"))
-            .expect("decode proposalId");
+    let proposal_id = B256::abi_decode(res.output().expect("proposeEpochTransition output"))
+        .expect("decode proposalId");
 
     // Executing before the timelock elapses must revert.
     let too_early = h.call(

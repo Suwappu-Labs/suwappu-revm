@@ -11,22 +11,24 @@
 //! | ecPairing   | 0x08    | 45,000*  | 225,000*| 5x         |
 //! | blake2f     | 0x09    | rounds×1 | rounds×2| 2x         |
 //! | point eval  | 0x0a    | 50,000   | 200,000 | 4x         |
+//! | P256VERIFY  | 0x0100  | 6,900 (Osaka) | 6,900 | Enabled in MonadEight+ |
 //! | staking     | 0x1000  | N/A      | varies  | Monad-only |
+//! | reserve     | 0x1001  | N/A      | 100      | Monad-only |
 //!
 //! *Base cost per operation
 
-use crate::{api::exec::MonadContextTr, reserve_balance, staking, MonadSpecId};
+use crate::{api::exec::MonadContextTr, reserve_balance, staking, MonadHardfork};
+use alloc::string::String;
 use revm::{
     context::Cfg,
     handler::{EthPrecompiles, PrecompileProvider},
     interpreter::{CallInputs, InterpreterResult},
     precompile::{
-        bn254, kzg_point_evaluation, secp256r1, Precompile, PrecompileError, PrecompileId,
+        bn254, kzg_point_evaluation, secp256r1, Precompile, PrecompileHalt, PrecompileId,
         PrecompileOutput, PrecompileResult, Precompiles,
     },
-    primitives::{alloy_primitives::B512, hardfork::SpecId, Address, Bytes, B256},
+    primitives::{alloy_primitives::B512, Address, AddressSet, Bytes, OnceLock, B256},
 };
-use std::{boxed::Box, string::String};
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Monad Gas Constants
@@ -58,18 +60,18 @@ pub const MONAD_POINT_EVALUATION_GAS: u64 = 200_000;
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /// Monad ecRecover precompile run function
-fn monad_ecrecover_run(input: &[u8], gas_limit: u64) -> PrecompileResult {
+fn monad_ecrecover_run(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
     use revm::precompile::{crypto, utilities::right_pad};
 
     if MONAD_ECRECOVER_GAS > gas_limit {
-        return Err(PrecompileError::OutOfGas);
+        return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir));
     }
 
     let input = right_pad::<128>(input);
 
     // `v` must be a 32-byte big-endian integer equal to 27 or 28.
     if !(input[32..63].iter().all(|&b| b == 0) && matches!(input[63], 27 | 28)) {
-        return Ok(PrecompileOutput::new(MONAD_ECRECOVER_GAS, Bytes::new()));
+        return Ok(PrecompileOutput::new(MONAD_ECRECOVER_GAS, Bytes::new(), reservoir));
     }
 
     let msg = <&B256>::try_from(&input[0..32]).unwrap();
@@ -78,46 +80,65 @@ fn monad_ecrecover_run(input: &[u8], gas_limit: u64) -> PrecompileResult {
 
     let res = crypto().secp256k1_ecrecover(&sig.0, recid, &msg.0).ok();
     let out = res.map(|o| o.to_vec().into()).unwrap_or_default();
-    Ok(PrecompileOutput::new(MONAD_ECRECOVER_GAS, out))
+    Ok(PrecompileOutput::new(MONAD_ECRECOVER_GAS, out, reservoir))
 }
 
 /// Monad ecAdd precompile run function
-fn monad_ec_add_run(input: &[u8], gas_limit: u64) -> PrecompileResult {
-    bn254::run_add(input, MONAD_EC_ADD_GAS, gas_limit)
+fn monad_ec_add_run(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
+    Ok(PrecompileOutput::from_eth_result(
+        bn254::run_add(input, MONAD_EC_ADD_GAS, gas_limit),
+        reservoir,
+    ))
 }
 
 /// Monad ecMul precompile run function
-fn monad_ec_mul_run(input: &[u8], gas_limit: u64) -> PrecompileResult {
-    bn254::run_mul(input, MONAD_EC_MUL_GAS, gas_limit)
+fn monad_ec_mul_run(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
+    Ok(PrecompileOutput::from_eth_result(
+        bn254::run_mul(input, MONAD_EC_MUL_GAS, gas_limit),
+        reservoir,
+    ))
 }
 
 /// Monad ecPairing precompile run function
-fn monad_ec_pairing_run(input: &[u8], gas_limit: u64) -> PrecompileResult {
-    bn254::run_pair(input, MONAD_EC_PAIRING_PER_POINT_GAS, MONAD_EC_PAIRING_BASE_GAS, gas_limit)
+fn monad_ec_pairing_run(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
+    Ok(PrecompileOutput::from_eth_result(
+        bn254::run_pair(
+            input,
+            MONAD_EC_PAIRING_PER_POINT_GAS,
+            MONAD_EC_PAIRING_BASE_GAS,
+            gas_limit,
+        ),
+        reservoir,
+    ))
 }
 
 /// Monad blake2f precompile run function
-fn monad_blake2f_run(input: &[u8], gas_limit: u64) -> PrecompileResult {
+fn monad_blake2f_run(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
     use revm::precompile::crypto;
 
     const INPUT_LENGTH: usize = 213;
 
     if input.len() != INPUT_LENGTH {
-        return Err(PrecompileError::Blake2WrongLength);
+        return Ok(PrecompileOutput::halt(PrecompileHalt::Blake2WrongLength, reservoir));
     }
 
     // Parse number of rounds (4 bytes)
     let rounds = u32::from_be_bytes(input[..4].try_into().unwrap());
     let gas_used = rounds as u64 * MONAD_BLAKE2F_ROUND_GAS;
     if gas_used > gas_limit {
-        return Err(PrecompileError::OutOfGas);
+        return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir));
     }
 
     // Parse final block flag
     let f = match input[212] {
         0 => false,
         1 => true,
-        _ => return Err(PrecompileError::Blake2WrongFinalIndicatorFlag),
+        _ => {
+            return Ok(PrecompileOutput::halt(
+                PrecompileHalt::Blake2WrongFinalIndicatorFlag,
+                reservoir,
+            ));
+        }
     };
 
     // Parse state vector h (8 × u64)
@@ -136,34 +157,34 @@ fn monad_blake2f_run(input: &[u8], gas_limit: u64) -> PrecompileResult {
     let t_0 = u64::from_le_bytes(input[196..204].try_into().unwrap());
     let t_1 = u64::from_le_bytes(input[204..212].try_into().unwrap());
 
-    crypto().blake2_compress(rounds, &mut h, m, [t_0, t_1], f);
+    crypto().blake2_compress(rounds, &mut h, &m, &[t_0, t_1], f);
 
     let mut out = [0u8; 64];
     for (i, h) in (0..64).step_by(8).zip(h.iter()) {
         out[i..i + 8].copy_from_slice(&h.to_le_bytes());
     }
 
-    Ok(PrecompileOutput::new(gas_used, out.into()))
+    Ok(PrecompileOutput::new(gas_used, out.into(), reservoir))
 }
 
 /// Monad KZG point evaluation precompile run function
-fn monad_point_evaluation_run(input: &[u8], gas_limit: u64) -> PrecompileResult {
+fn monad_point_evaluation_run(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
     use revm::precompile::crypto;
 
     if gas_limit < MONAD_POINT_EVALUATION_GAS {
-        return Err(PrecompileError::OutOfGas);
+        return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir));
     }
 
     // Verify input length.
     if input.len() != 192 {
-        return Err(PrecompileError::BlobInvalidInputLength);
+        return Ok(PrecompileOutput::halt(PrecompileHalt::BlobInvalidInputLength, reservoir));
     }
 
     // Verify commitment matches versioned_hash
     let versioned_hash = &input[..32];
     let commitment = &input[96..144];
     if kzg_point_evaluation::kzg_to_versioned_hash(commitment) != versioned_hash {
-        return Err(PrecompileError::BlobMismatchedVersion);
+        return Ok(PrecompileOutput::halt(PrecompileHalt::BlobMismatchedVersion, reservoir));
     }
 
     // Verify KZG proof with z and y in big endian format
@@ -171,10 +192,16 @@ fn monad_point_evaluation_run(input: &[u8], gas_limit: u64) -> PrecompileResult 
     let z = input[32..64].try_into().unwrap();
     let y = input[64..96].try_into().unwrap();
     let proof = input[144..192].try_into().unwrap();
-    crypto().verify_kzg_proof(z, y, commitment, proof)?;
+    if let Err(halt) = crypto().verify_kzg_proof(z, y, commitment, proof) {
+        return Ok(PrecompileOutput::halt(halt, reservoir));
+    }
 
     // Return FIELD_ELEMENTS_PER_BLOB and BLS_MODULUS as padded 32 byte big endian values
-    Ok(PrecompileOutput::new(MONAD_POINT_EVALUATION_GAS, kzg_point_evaluation::RETURN_VALUE.into()))
+    Ok(PrecompileOutput::new(
+        MONAD_POINT_EVALUATION_GAS,
+        kzg_point_evaluation::RETURN_VALUE.into(),
+        reservoir,
+    ))
 }
 
 /// Suwappu DAG ML-DSA-65 (FIPS 204) verify precompile gas cost. Native verify;
@@ -197,12 +224,12 @@ pub const SUWAPPU_MLDSA65_SIGNATURE_LEN: usize = 3309;
 /// trust anchor (P5b):
 /// it lets mint/unlock/finalize require a real FIPS-204 signature, with no SNARK
 /// wrapper and no scheme substitution.
-fn suwappu_mldsa65_verify_run(input: &[u8], gas_limit: u64) -> PrecompileResult {
+fn suwappu_mldsa65_verify_run(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
     if SUWAPPU_MLDSA65_VERIFY_GAS > gas_limit {
-        return Err(PrecompileError::OutOfGas);
+        return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir));
     }
     let out = B256::with_last_byte(suwappu_mldsa65_verify(input) as u8);
-    Ok(PrecompileOutput::new(SUWAPPU_MLDSA65_VERIFY_GAS, out.into()))
+    Ok(PrecompileOutput::new(SUWAPPU_MLDSA65_VERIFY_GAS, out.into(), reservoir))
 }
 
 /// `true` iff `input` is `pubkey || signature || message` with a FIPS 204
@@ -238,14 +265,14 @@ pub const SUWAPPU_BLAKE3_WORD_GAS: u64 = 6;
 /// must recompute those digests before ML-DSA-verifying the signatures (the EVM
 /// exposes KECCAK256 but not BLAKE3). Standard unkeyed BLAKE3, byte-identical to
 /// the off-chain `blake3::hash` used in suwappu-crypto.
-fn suwappu_blake3_run(input: &[u8], gas_limit: u64) -> PrecompileResult {
+fn suwappu_blake3_run(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
     let words = (input.len() as u64).div_ceil(32);
     let gas_used = SUWAPPU_BLAKE3_BASE_GAS + SUWAPPU_BLAKE3_WORD_GAS * words;
     if gas_used > gas_limit {
-        return Err(PrecompileError::OutOfGas);
+        return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir));
     }
     let hash = blake3::hash(input);
-    Ok(PrecompileOutput::new(gas_used, Bytes::from(hash.as_bytes().to_vec())))
+    Ok(PrecompileOutput::new(gas_used, Bytes::copy_from_slice(hash.as_bytes()), reservoir))
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -282,6 +309,20 @@ pub const MONAD_POINT_EVALUATION: Precompile = Precompile::new(
     monad_point_evaluation_run,
 );
 
+/// Suwappu ML-DSA-65 verify precompile (address 0x0101, 12000 gas)
+pub const SUWAPPU_MLDSA65_VERIFY: Precompile = Precompile::new(
+    PrecompileId::Custom(alloc::borrow::Cow::Borrowed("MLDSA65_VERIFY")),
+    revm::precompile::u64_to_address(0x0101),
+    suwappu_mldsa65_verify_run,
+);
+
+/// Suwappu BLAKE3 precompile (address 0x0102, 30 gas + 6 per word)
+pub const SUWAPPU_BLAKE3: Precompile = Precompile::new(
+    PrecompileId::Custom(alloc::borrow::Cow::Borrowed("BLAKE3")),
+    revm::precompile::u64_to_address(0x0102),
+    suwappu_blake3_run,
+);
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // Monad Precompile Provider
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -292,17 +333,51 @@ pub struct MonadPrecompiles {
     /// Inner precompile provider with Monad-specific gas costs.
     inner: EthPrecompiles,
     /// Spec id of the precompile provider.
-    spec: MonadSpecId,
+    spec: MonadHardfork,
+    /// Warm precompile addresses exposed to the journal.
+    warm_addresses: AddressSet,
 }
 
 impl MonadPrecompiles {
     /// Create a new precompile provider with the given spec.
     #[inline]
-    pub fn new_with_spec(spec: MonadSpecId) -> Self {
-        // Start with Ethereum precompiles for the underlying spec
+    pub fn new_with_spec(spec: MonadHardfork) -> Self {
+        let eth_spec = spec.into_eth_spec();
+        let precompiles = monad_precompiles(spec);
+
+        let mut warm_addresses = precompiles.addresses_set().clone();
+        warm_addresses.insert(staking::storage::STAKING_ADDRESS);
+        if MonadHardfork::MonadNine.is_enabled_in(spec) {
+            warm_addresses.insert(reserve_balance::abi::RESERVE_BALANCE_ADDRESS);
+        }
+
+        Self { inner: EthPrecompiles { precompiles, spec: eth_spec }, spec, warm_addresses }
+    }
+
+    /// Precompiles getter.
+    #[inline]
+    pub const fn precompiles(&self) -> &'static Precompiles {
+        self.inner.precompiles
+    }
+}
+
+fn monad_precompiles(spec: MonadHardfork) -> &'static Precompiles {
+    static MONAD_EIGHT: OnceLock<Precompiles> = OnceLock::new();
+    static MONAD_NINE: OnceLock<Precompiles> = OnceLock::new();
+    static MONAD_TEN: OnceLock<Precompiles> = OnceLock::new();
+    static MONAD_NEXT: OnceLock<Precompiles> = OnceLock::new();
+
+    let precompiles = match spec {
+        MonadHardfork::MonadEight => &MONAD_EIGHT,
+        MonadHardfork::MonadNine => &MONAD_NINE,
+        MonadHardfork::MonadTen => &MONAD_TEN,
+        MonadHardfork::MonadNext => &MONAD_NEXT,
+    };
+    precompiles.get_or_init(|| {
+        // Start with Ethereum precompiles for the underlying spec.
         let mut precompiles = Precompiles::new(spec.into_eth_spec().into()).clone();
 
-        // Override with Monad-specific gas costs
+        // Override with Monad-specific gas costs.
         precompiles.extend([
             MONAD_ECRECOVER,
             MONAD_EC_ADD,
@@ -312,38 +387,14 @@ impl MonadPrecompiles {
             MONAD_POINT_EVALUATION,
         ]);
 
-        // Add P256VERIFY precompile (RIP-7212 / EIP-7951)
-        // Address: 0x0100, Gas: 3450 (same as Ethereum pre-Osaka)
-        precompiles.extend([secp256r1::P256VERIFY]);
+        // Add P256VERIFY precompile (RIP-7212 / EIP-7951).
+        precompiles.extend([secp256r1::P256VERIFY_OSAKA]);
 
-        // P5b: native ML-DSA-65 (FIPS 204) post-quantum verify precompile at 0x0101.
-        precompiles.extend([Precompile::new(
-            PrecompileId::custom("MLDSA65_VERIFY"),
-            revm::precompile::u64_to_address(0x0101),
-            suwappu_mldsa65_verify_run,
-        )]);
-
-        // BLAKE3 hash precompile at 0x0102 (Suwappu-DAG consensus cert/vote digests).
-        precompiles.extend([Precompile::new(
-            PrecompileId::custom("BLAKE3"),
-            revm::precompile::u64_to_address(0x0102),
-            suwappu_blake3_run,
-        )]);
-
-        Self {
-            inner: EthPrecompiles {
-                precompiles: Box::leak(Box::new(precompiles)),
-                spec: SpecId::default(),
-            },
-            spec,
-        }
-    }
-
-    /// Precompiles getter.
-    #[inline]
-    pub const fn precompiles(&self) -> &'static Precompiles {
-        self.inner.precompiles
-    }
+        // Suwappu additions: ML-DSA-65 verify (0x0101, P5b) and BLAKE3 (0x0102,
+        // Suwappu-DAG consensus cert/vote digests).
+        precompiles.extend([SUWAPPU_MLDSA65_VERIFY, SUWAPPU_BLAKE3]);
+        precompiles
+    })
 }
 
 impl<CTX> PrecompileProvider<CTX> for MonadPrecompiles
@@ -381,20 +432,14 @@ where
     }
 
     #[inline]
-    fn warm_addresses(&self) -> Box<impl Iterator<Item = Address>> {
-        // Include staking precompile address along with standard ones
-        let mut addresses = vec![staking::storage::STAKING_ADDRESS];
-        if MonadSpecId::MonadNine.is_enabled_in(self.spec) {
-            addresses.push(reserve_balance::abi::RESERVE_BALANCE_ADDRESS);
-        }
-        addresses.extend(self.inner.warm_addresses());
-        Box::new(addresses.into_iter())
+    fn warm_addresses(&self) -> &AddressSet {
+        &self.warm_addresses
     }
 
     #[inline]
     fn contains(&self, address: &Address) -> bool {
         *address == staking::storage::STAKING_ADDRESS
-            || (MonadSpecId::MonadNine.is_enabled_in(self.spec)
+            || (MonadHardfork::MonadNine.is_enabled_in(self.spec)
                 && *address == reserve_balance::abi::RESERVE_BALANCE_ADDRESS)
             || self.inner.contains(address)
     }
@@ -402,14 +447,18 @@ where
 
 impl Default for MonadPrecompiles {
     fn default() -> Self {
-        Self::new_with_spec(MonadSpecId::default())
+        Self::new_with_spec(MonadHardfork::default())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use revm::precompile::{self, PrecompileError};
+    use crate::api::default_ctx::MonadContext;
+    use alloc::{vec, vec::Vec};
+    use core::ptr;
+    use revm::database::InMemoryDB;
+    use revm::precompile::{self, PrecompileHalt, PrecompileStatus};
     use revm::primitives::{hex, U256};
 
     fn modexp_input(base: &[u8], exponent: &[u8], modulus: &[u8]) -> Vec<u8> {
@@ -423,7 +472,7 @@ mod tests {
         input
     }
 
-    fn modexp_precompile(spec: MonadSpecId) -> &'static Precompile {
+    fn modexp_precompile(spec: MonadHardfork) -> &'static Precompile {
         MonadPrecompiles::new_with_spec(spec)
             .precompiles()
             .get(&precompile::u64_to_address(0x05))
@@ -440,6 +489,31 @@ mod tests {
         assert_eq!(MONAD_EC_PAIRING_PER_POINT_GAS, 170_000);
         assert_eq!(MONAD_BLAKE2F_ROUND_GAS, 2);
         assert_eq!(MONAD_POINT_EVALUATION_GAS, 200_000);
+    }
+
+    #[test]
+    fn test_monad_precompile_maps_are_reused_across_transitions() {
+        let eight = MonadPrecompiles::new_with_spec(MonadHardfork::MonadEight).precompiles();
+        let nine = MonadPrecompiles::new_with_spec(MonadHardfork::MonadNine).precompiles();
+        let ten = MonadPrecompiles::new_with_spec(MonadHardfork::MonadTen).precompiles();
+        let next = MonadPrecompiles::new_with_spec(MonadHardfork::MonadNext).precompiles();
+        assert!(!ptr::eq(eight, nine));
+        assert!(!ptr::eq(nine, ten));
+        assert!(!ptr::eq(ten, next));
+
+        let mut provider = MonadPrecompiles::new_with_spec(MonadHardfork::MonadEight);
+        for _ in 0..64 {
+            assert!(PrecompileProvider::<MonadContext<InMemoryDB>>::set_spec(
+                &mut provider,
+                MonadHardfork::MonadNine,
+            ));
+            assert!(ptr::eq(provider.precompiles(), nine));
+            assert!(PrecompileProvider::<MonadContext<InMemoryDB>>::set_spec(
+                &mut provider,
+                MonadHardfork::MonadEight,
+            ));
+            assert!(ptr::eq(provider.precompiles(), eight));
+        }
     }
 
     #[test]
@@ -559,7 +633,7 @@ mod tests {
         .unwrap();
 
         // Execute with high gas limit
-        let result = precompile.execute(&input, 100_000).expect("ecAdd should succeed");
+        let result = precompile.execute(&input, 100_000, 0).expect("ecAdd should succeed");
 
         // Verify Monad gas cost is used (300, not Ethereum's 150)
         assert_eq!(result.gas_used, MONAD_EC_ADD_GAS, "ecAdd should use Monad gas cost of 300");
@@ -585,7 +659,7 @@ mod tests {
         .unwrap();
 
         // Execute with high gas limit
-        let result = precompile.execute(&input, 100_000).expect("ecMul should succeed");
+        let result = precompile.execute(&input, 100_000, 0).expect("ecMul should succeed");
 
         // Verify Monad gas cost is used (30000, not Ethereum's 6000)
         assert_eq!(result.gas_used, MONAD_EC_MUL_GAS, "ecMul should use Monad gas cost of 30000");
@@ -612,7 +686,7 @@ mod tests {
         .unwrap();
 
         // Execute with high gas limit
-        let result = precompile.execute(&input, 100_000).expect("ecRecover should succeed");
+        let result = precompile.execute(&input, 100_000, 0).expect("ecRecover should succeed");
 
         // Verify Monad gas cost is used (6000, not Ethereum's 3000)
         assert_eq!(
@@ -644,7 +718,7 @@ mod tests {
         .unwrap();
 
         // Execute with high gas limit (1 point = base + per_point = 225000 + 170000 = 395000)
-        let result = precompile.execute(&input, 500_000).expect("ecPairing should succeed");
+        let result = precompile.execute(&input, 500_000, 0).expect("ecPairing should succeed");
 
         // Verify Monad gas cost is used (225000 base + 170000 per point = 395000)
         let expected_gas = MONAD_EC_PAIRING_BASE_GAS + MONAD_EC_PAIRING_PER_POINT_GAS;
@@ -679,7 +753,7 @@ mod tests {
         .unwrap();
 
         // Execute with high gas limit (12 rounds × 2 = 24 gas)
-        let result = precompile.execute(&input, 100).expect("blake2f should succeed");
+        let result = precompile.execute(&input, 100, 0).expect("blake2f should succeed");
 
         // Verify Monad gas cost is used (rounds × 2)
         let expected_gas = 12 * MONAD_BLAKE2F_ROUND_GAS;
@@ -713,13 +787,13 @@ mod tests {
         .unwrap();
 
         // Execute with high gas limit
-        let result = precompile.execute(&input, 10_000).expect("P256VERIFY should succeed");
+        let result = precompile.execute(&input, 10_000, 0).expect("P256VERIFY should succeed");
 
-        // Verify Ethereum pre-Osaka gas cost is used (3450)
+        // Verify Osaka gas cost is used (6900, matching C++ client)
         assert_eq!(
             result.gas_used,
-            revm::precompile::secp256r1::P256VERIFY_BASE_GAS_FEE,
-            "P256VERIFY should use Ethereum gas cost of 3450"
+            revm::precompile::secp256r1::P256VERIFY_BASE_GAS_FEE_OSAKA,
+            "P256VERIFY should use Osaka gas cost of 6900"
         );
     }
 
@@ -754,19 +828,22 @@ mod tests {
         input.extend_from_slice(sig.as_bytes());
         input.extend_from_slice(message);
 
-        let result = precompile.execute(&input, 100_000).expect("precompile should run");
+        let result = precompile.execute(&input, 100_000, 0).expect("precompile should run");
         assert_eq!(result.gas_used, SUWAPPU_MLDSA65_VERIFY_GAS, "priced at the P5b gas");
         assert_eq!(result.bytes.last().copied(), Some(1u8), "valid ML-DSA-65 sig -> true word");
 
         // Tampered message -> false word (precompile never panics).
         let mut tampered = input.clone();
         *tampered.last_mut().unwrap() ^= 0xff;
-        let bad = precompile.execute(&tampered, 100_000).expect("precompile should run");
+        let bad = precompile.execute(&tampered, 100_000, 0).expect("precompile should run");
         assert_eq!(bad.bytes.last().copied(), Some(0u8), "tampered message -> false word");
 
         // Under-gassed -> OutOfGas.
         assert!(
-            precompile.execute(&input, SUWAPPU_MLDSA65_VERIFY_GAS - 1).is_err(),
+            matches!(
+                precompile.execute(&input, SUWAPPU_MLDSA65_VERIFY_GAS - 1, 0).unwrap().status,
+                PrecompileStatus::Halt(PrecompileHalt::OutOfGas)
+            ),
             "under-gas reverts"
         );
     }
@@ -782,7 +859,7 @@ mod tests {
             .expect("BLAKE3 precompile (0x0102) should exist");
 
         // Official BLAKE3 test vectors.
-        let r0 = precompile.execute(b"", 1_000).expect("run");
+        let r0 = precompile.execute(b"", 1_000, 0).expect("run");
         assert_eq!(
             hex::encode(r0.bytes.as_ref()),
             "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
@@ -790,7 +867,7 @@ mod tests {
         );
         assert_eq!(r0.gas_used, SUWAPPU_BLAKE3_BASE_GAS);
 
-        let r1 = precompile.execute(b"abc", 1_000).expect("run");
+        let r1 = precompile.execute(b"abc", 1_000, 0).expect("run");
         assert_eq!(
             hex::encode(r1.bytes.as_ref()),
             "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
@@ -800,7 +877,10 @@ mod tests {
 
         // under-gas: 100 bytes = 4 words => 30 + 24 = 54 gas; supplying 30 reverts.
         assert!(
-            precompile.execute(&[0u8; 100], SUWAPPU_BLAKE3_BASE_GAS).is_err(),
+            matches!(
+                precompile.execute(&[0u8; 100], SUWAPPU_BLAKE3_BASE_GAS, 0).unwrap().status,
+                PrecompileStatus::Halt(PrecompileHalt::OutOfGas)
+            ),
             "under-gas reverts"
         );
     }
@@ -810,16 +890,23 @@ mod tests {
         let oversized_input = modexp_input(&vec![0u8; 1025], &[0x01], &[0x01]);
 
         let monad_eight_result =
-            modexp_precompile(MonadSpecId::MonadEight).execute(&oversized_input, 100_000_000);
+            modexp_precompile(MonadHardfork::MonadEight).execute(&oversized_input, 100_000_000, 0);
         assert!(
             monad_eight_result.is_ok(),
             "MonadEight should not apply the Osaka MODEXP size limit"
         );
 
         let monad_nine_result =
-            modexp_precompile(MonadSpecId::MonadNine).execute(&oversized_input, 100_000_000);
+            modexp_precompile(MonadHardfork::MonadNine).execute(&oversized_input, 100_000_000, 0);
         assert!(
-            matches!(monad_nine_result, Err(PrecompileError::ModexpEip7823LimitSize)),
+            matches!(
+                monad_nine_result,
+                Ok(ref output)
+                    if matches!(
+                        output.status,
+                        PrecompileStatus::Halt(PrecompileHalt::ModexpEip7823LimitSize)
+                    )
+            ),
             "MonadNine should reject oversized MODEXP input, got {monad_nine_result:?}"
         );
     }
@@ -833,11 +920,11 @@ mod tests {
                 .expect("valid modulus hex"),
         );
 
-        let monad_eight_result = modexp_precompile(MonadSpecId::MonadEight)
-            .execute(&input, 10_000_000)
+        let monad_eight_result = modexp_precompile(MonadHardfork::MonadEight)
+            .execute(&input, 10_000_000, 0)
             .expect("MonadEight MODEXP should succeed");
-        let monad_nine_result = modexp_precompile(MonadSpecId::MonadNine)
-            .execute(&input, 10_000_000)
+        let monad_nine_result = modexp_precompile(MonadHardfork::MonadNine)
+            .execute(&input, 10_000_000, 0)
             .expect("MonadNine MODEXP should succeed");
 
         assert_eq!(

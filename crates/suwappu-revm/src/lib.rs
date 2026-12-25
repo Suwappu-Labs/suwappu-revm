@@ -1,10 +1,17 @@
 //! Monad-specific EVM implementation.
 //!
 //! This crate provides Monad-specific customizations for REVM:
-//! - Gas limit charging (no refunds)
-//! - Custom precompiles (including staking at 0x1000)
-//! - Custom gas costs
-//! - Custom code size limits (128KB max code, 256KB max initcode)
+//! - Full gas-limit charging without refunds
+//! - Monad opcode gas and bytecode size limits
+//! - MIP-3 memory pricing and feature-gated pooled memory limits
+//! - Per-frame Monad hardfork instruction and precompile selection
+//! - Repriced and Monad-specific protocol precompiles
+
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 /// API module for building and executing Monad EVM.
 pub mod api;
@@ -20,15 +27,19 @@ pub mod handler;
 pub mod instructions;
 /// Monad journal wrapper with reserve-balance tracking.
 pub mod journal;
-/// MIP-3: Linear memory cost model with 8 MB pooled limit.
+/// MIP-3 linear memory costs with a feature-gated 8 MiB pooled limit.
 pub mod memory;
+/// MIP-8 page-based storage access tracking and gas accounting.
+pub mod page;
+/// MIP-8 storage opcode overrides.
+pub mod page_opcode;
 /// Monad precompiles with custom gas pricing.
 pub mod precompiles;
 /// Monad reserve-balance precompile (0x1001).
 pub mod reserve_balance;
 /// Monad specification identifiers and hardfork definitions.
 pub mod spec;
-/// Monad staking precompile (0x1000) - read-only view methods.
+/// Monad staking precompile (0x1000).
 pub mod staking;
 
 pub use api::*;

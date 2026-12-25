@@ -22,10 +22,14 @@ the Monad client; Monad's own rules for `MonadNine` did not change.
 - An EIP-7702 account that delegates to the staking or reserve-balance precompile can no longer be
   used to call it.
 - A rejected staking call consumes its gas.
+- The block beneficiary's reward no longer overflows `u128`.
 
 #### Opt-in with `MonadTen`
 
 - MIP-8 page-level storage warming and `SSTORE` gas.
+- `0x0101` charges 6 gas per 32-byte word of message on top of the 12,000 base (the EIP-8355
+  formula). Without it, hashing an 8 MiB message costs the caller the same as a 32-byte one, and
+  one 30M-gas transaction can hold a node for over half a minute.
 
 ## monad-revm (upstream)
 

@@ -267,7 +267,7 @@ bridge:
 
 | Address | Precompile | Purpose |
 |---------|-----------|---------|
-| `0x0101` | ML-DSA-65 verify (FIPS 204) | Verify each validator's bridge-header attestation signature |
+| `0x0101` | ML-DSA-65 verify (FIPS 204), 12,000 gas (+6 per message word from `MonadTen`) | Verify each validator's bridge-header attestation signature |
 | `0x0102` | BLAKE3 hash | Recompute the 148-byte header preimage digest on-chain |
 
 ### How it fits into the bridge

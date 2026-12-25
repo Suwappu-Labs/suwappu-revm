@@ -204,10 +204,17 @@ fn monad_point_evaluation_run(input: &[u8], gas_limit: u64, reservoir: u64) -> P
     ))
 }
 
-/// Suwappu DAG ML-DSA-65 (FIPS 204) verify precompile gas cost. Native verify;
-/// priced ~12k — heavier than EIP-8051's 4,500 for ML-DSA-44, with a DoS-underprice
-/// margin (P5b proposes 8–12k). Benchmark + tighten before mainnet.
+/// Suwappu DAG ML-DSA-65 (FIPS 204) verify precompile gas cost. Between the drafts'
+/// ML-DSA-65 prices: 9,000 in EIP-8355 and 17,000 in EIP-8051 (December 2026).
+/// Benchmark + tighten before mainnet.
 pub const SUWAPPU_MLDSA65_VERIFY_GAS: u64 = 12_000;
+
+/// Gas per 32-byte word of message for `0x0101`, charged from `MonadTen` on. Same
+/// rate as KECCAK256 and as the ML-DSA precompile proposed in EIP-8355.
+///
+/// The message is hashed in full, so without this an 8 MiB message (about 19 ms)
+/// costs its caller the same 12,000 gas as a 32-byte digest.
+pub const SUWAPPU_MLDSA65_MESSAGE_WORD_GAS: u64 = 6;
 
 /// ML-DSA-65 public key length (FIPS 204, table 2).
 pub const SUWAPPU_MLDSA65_PUBKEY_LEN: usize = 1952;
@@ -225,11 +232,33 @@ pub const SUWAPPU_MLDSA65_SIGNATURE_LEN: usize = 3309;
 /// it lets mint/unlock/finalize require a real FIPS-204 signature, with no SNARK
 /// wrapper and no scheme substitution.
 fn suwappu_mldsa65_verify_run(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
-    if SUWAPPU_MLDSA65_VERIFY_GAS > gas_limit {
+    suwappu_mldsa65_verify_with_gas(input, SUWAPPU_MLDSA65_VERIFY_GAS, gas_limit, reservoir)
+}
+
+/// [`suwappu_mldsa65_verify_run`] with the message length priced in (`MonadTen`+).
+fn suwappu_mldsa65_verify_metered_run(
+    input: &[u8],
+    gas_limit: u64,
+    reservoir: u64,
+) -> PrecompileResult {
+    let message_len =
+        input.len().saturating_sub(SUWAPPU_MLDSA65_PUBKEY_LEN + SUWAPPU_MLDSA65_SIGNATURE_LEN);
+    let gas_used = SUWAPPU_MLDSA65_VERIFY_GAS
+        + SUWAPPU_MLDSA65_MESSAGE_WORD_GAS * (message_len as u64).div_ceil(32);
+    suwappu_mldsa65_verify_with_gas(input, gas_used, gas_limit, reservoir)
+}
+
+fn suwappu_mldsa65_verify_with_gas(
+    input: &[u8],
+    gas_used: u64,
+    gas_limit: u64,
+    reservoir: u64,
+) -> PrecompileResult {
+    if gas_used > gas_limit {
         return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir));
     }
     let out = B256::with_last_byte(suwappu_mldsa65_verify(input) as u8);
-    Ok(PrecompileOutput::new(SUWAPPU_MLDSA65_VERIFY_GAS, out.into(), reservoir))
+    Ok(PrecompileOutput::new(gas_used, out.into(), reservoir))
 }
 
 /// `true` iff `input` is `pubkey || signature || message` with a FIPS 204
@@ -316,6 +345,14 @@ pub const SUWAPPU_MLDSA65_VERIFY: Precompile = Precompile::new(
     suwappu_mldsa65_verify_run,
 );
 
+/// Suwappu ML-DSA-65 verify precompile from `MonadTen` on (address 0x0101, 12000 gas
+/// plus 6 per message word)
+pub const SUWAPPU_MLDSA65_VERIFY_METERED: Precompile = Precompile::new(
+    PrecompileId::Custom(alloc::borrow::Cow::Borrowed("MLDSA65_VERIFY")),
+    revm::precompile::u64_to_address(0x0101),
+    suwappu_mldsa65_verify_metered_run,
+);
+
 /// Suwappu BLAKE3 precompile (address 0x0102, 30 gas + 6 per word)
 pub const SUWAPPU_BLAKE3: Precompile = Precompile::new(
     PrecompileId::Custom(alloc::borrow::Cow::Borrowed("BLAKE3")),
@@ -392,7 +429,12 @@ fn monad_precompiles(spec: MonadHardfork) -> &'static Precompiles {
 
         // Suwappu additions: ML-DSA-65 verify (0x0101, P5b) and BLAKE3 (0x0102,
         // Suwappu-DAG consensus cert/vote digests).
-        precompiles.extend([SUWAPPU_MLDSA65_VERIFY, SUWAPPU_BLAKE3]);
+        let mldsa65_verify = if MonadHardfork::MonadTen.is_enabled_in(spec) {
+            SUWAPPU_MLDSA65_VERIFY_METERED
+        } else {
+            SUWAPPU_MLDSA65_VERIFY
+        };
+        precompiles.extend([mldsa65_verify, SUWAPPU_BLAKE3]);
         precompiles
     })
 }
@@ -846,6 +888,16 @@ mod tests {
             ),
             "under-gas reverts"
         );
+
+        // MonadTen also charges the 45-byte message: 2 words x 6 gas. Same answer.
+        let metered = MonadPrecompiles::new_with_spec(MonadHardfork::MonadTen)
+            .precompiles()
+            .get(&revm::precompile::u64_to_address(0x0101))
+            .expect("ML-DSA-65 precompile (0x0101) should exist")
+            .execute(&input, 100_000, 0)
+            .expect("precompile should run");
+        assert_eq!(metered.gas_used, SUWAPPU_MLDSA65_VERIFY_GAS + 12);
+        assert_eq!(metered.bytes, result.bytes);
     }
 
     #[test]

@@ -7,20 +7,26 @@
 Merges upstream `monad-revm` v0.8.0 (`revm` 34 to 43). The default hardfork stays `MonadNine`;
 upstream moved its default to `MonadTen`. `MonadSpecId` is now an alias of `MonadHardfork`.
 
+Two upstream fixes newer than v0.8.0 are included: the block reward no longer overflows `u128`
+(`8ca4e28`), and an EIP-7702 account that delegates to a precompile runs as empty code (`42d2cc5`).
+v0.8.0 alone runs the precompile there. This fork never did, so the second one changes nothing for it.
+
 #### Execution changes under the default hardfork
 
 These change gas or results for transactions on `MonadNine` (and `MonadEight` where the rule applies),
-so nodes of one network must move to this version together. Each brings the emulation in line with
-the Monad client; Monad's own rules for `MonadNine` did not change.
+so nodes of one network must move to this version together. Except for `0x0101`, each comes from
+upstream's emulation of the Monad client; Monad's own rules for `MonadNine` did not change.
 
 - `0x0101` gives the FIPS 204 answer on every CPU. Hosts with AVX2 used to accept some
   non-conforming signatures and reject some valid ones (RUSTSEC-2026-0586).
 - `P256VERIFY` (`0x0100`) costs 6,900 gas instead of 3,450.
 - A transaction whose sender can pay the gas but not the value is now included and fails. It used
   to be refused before inclusion.
+- A transaction whose sender can pay gas limit x effective gas price, but not gas limit x max fee,
+  is now included and runs normally. It used to be refused before inclusion.
 - `CREATE` and `CREATE2` halt when run in an EIP-7702 delegated account.
-- An EIP-7702 account that delegates to the staking or reserve-balance precompile can no longer be
-  used to call it.
+- A call to an EIP-7702 account that delegates to the staking or reserve-balance precompile now
+  reverts and consumes the call's gas. It used to succeed and do nothing.
 - A rejected staking call consumes its gas.
 - The block beneficiary's reward no longer overflows `u128`.
 

@@ -157,7 +157,7 @@ impl Harness {
     /// Advance the simulated `block.timestamp` by `secs`. Used to cross the
     /// registry's timelock delay between a proposal reaching quorum and it
     /// becoming executable.
-    fn warp(&mut self, secs: u64) {
+    const fn warp(&mut self, secs: u64) {
         self.timestamp += secs;
     }
 

@@ -511,10 +511,9 @@ API (`publish_results: false`), so there is no public Scorecard badge.
 
 ### Notes
 
-- All third-party GitHub Actions in these workflows are pinned to full commit SHAs.
-- Actions billing is currently disabled on this repository, so the workflows are
-  staged and will run once billing is enabled. The committed SBOM provides the
-  artifact in the meantime.
+- All third-party GitHub Actions in the SBOM and Scorecard workflows are pinned to full commit SHAs.
+- `Cargo.lock` is committed: `suwappu-node` is a binary, the SBOM is generated from the lock file, and
+  two nodes built from one commit must run the same precompile code.
 - These are tooling and inventory aids only. This project has **not** undergone a
   third-party security audit and makes no SOC 2 or other compliance claims.
 
